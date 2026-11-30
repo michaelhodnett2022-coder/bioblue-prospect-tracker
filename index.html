@@ -234,6 +234,17 @@ body {
 .type-dot { display:inline-block;width:9px;height:9px;border-radius:50%;flex:none; }
 .p-type { display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:700;margin-bottom:3px;opacity:0.9; }
 .grade-badge { font-size:10px;font-weight:800;padding:1px 6px;border-radius:7px;background:rgba(255,255,255,0.15);margin-left:6px; }
+/* v2.5: Previously quoted (re-quote campaign) */
+.pq-badge { font-size:11px;font-weight:700;color:#FBBF24;margin-top:3px;line-height:1.35; }
+.pq-prior { display:inline-block;margin-left:6px;padding:1px 7px;border-radius:8px;background:rgba(248,113,113,0.16);color:#fca5a5;font-size:10px;font-weight:800; }
+.pq-chip-row { display:flex;gap:6px;flex-wrap:wrap;margin:0 0 10px; }
+.type-chip.pq.active { border-color:#FBBF24;color:#FBBF24;background:rgba(251,191,36,0.12); }
+.pq-warn { font-size:11.5px;font-weight:700;color:#FBBF24;background:rgba(251,191,36,0.1);border:1px solid rgba(251,191,36,0.35);border-radius:8px;padding:7px 9px;margin-bottom:8px; }
+.pq-note { font-size:12px;opacity:0.8;margin-bottom:4px; }
+.pq-q { border-top:1px solid rgba(255,255,255,0.08);padding:7px 0;font-size:12.5px; }
+.pq-q-top { display:flex;justify-content:space-between;gap:8px; }
+.pq-old { opacity:0.75; }
+.pq-file { font-size:11px;opacity:0.5;word-break:break-all; }
 .plan-flag { font-size:10px;font-weight:800;padding:1px 6px;border-radius:7px;background:#64d2ff;color:#001f3f;margin-left:6px; }
 .plan-row { margin-top:12px; }
 /* v1.7: card sections */
@@ -589,6 +600,8 @@ body.sheet-open { overflow:hidden; }
         <option value="suburb">Suburb A&ndash;Z</option>
         <option value="company">Company A&ndash;Z</option>
         <option value="type">Business type</option>
+        <option value="quote">Oldest quote first</option>
+        <option value="volume">Largest volume first</option>
       </select>
     </div>
     <div class="sheet-row" style="margin-top:20px;">
@@ -619,6 +632,7 @@ body.sheet-open { overflow:hidden; }
         <input type="text" id="nlContactPhone" placeholder="Office phone (optional)" inputmode="tel" autocomplete="off">
       </div>
       <input type="text" id="nlContactEmail" placeholder="Email (optional)" inputmode="email" autocomplete="off">
+      <input type="text" id="nlWebsite" placeholder="Website (optional)" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off">
       <input type="text" id="nlStreet" placeholder="Street address (optional)" autocomplete="chrome-off">
       <div class="sheet-row">
         <input type="text" id="nlSuburb" placeholder="Suburb" autocomplete="chrome-off">
@@ -893,6 +907,8 @@ let viewMode = 'pipeline';
 let searchFilter = '';
 let typeFilter = new Set();     // empty = all business types; '__none' = no type set
 let coldSort = 'oldest';
+// v2.5: Cold chip "Previously quoted" shows only re-quote campaign leads.
+let pqOnly = false;
 // "Acting as" — whichever BDM is using the app right now. Defaults new
 // leads to this person, persisted per-browser so it doesn't need resetting
 // every visit. Separate from bdmFilter, which is just what's shown.
@@ -1051,7 +1067,7 @@ const CLIENT_RECORDS_HEADERS = [
   'BDM Email','Max Vehicle Size','Latest Note',
   'Prospect \u2713','Quote Sent \u2713','Site Admin \u2713','Site Audit \u2713','Pkg Assessment \u2713','Customer \u2713',
   'Prospect Doc #','Admin Doc #','Audit Doc #','Packaged Doc #','Quote Doc #','Record Status',
-  'Drive Folder ID','Created Date','Created By','Cloned From Client ID','Notes Log'
+  'Drive Folder ID','Created Date','Created By','Cloned From Client ID','Notes Log','Website'
 ];
 
 let _adminSheetIdCache = null;
@@ -1107,6 +1123,7 @@ async function getDriveRootId() {
 // it isn't there yet (the forms self-heal the same way).
 function ensureOfficePhoneCol(rows, headers) {
   if (rows.length && !headers.includes('Business Contact Office Phone')) { headers.push('Business Contact Office Phone'); rows[0] = headers; }
+  if (rows.length && !headers.includes('Website')) { headers.push('Website'); rows[0] = headers; }
 }
 async function mintClientId(p) {
   const rootId = await getDriveRootId();
@@ -1145,6 +1162,7 @@ async function mintClientId(p) {
   set('Business Contact Email', p.contactEmail || '');
   set('Business Contact Phone', p.contactMobile || '');
   set('Business Contact Office Phone', p.contactPhone || '');
+  set('Website', p.website || '');
   set('KDM Name', p.contact2Name || '');
   set('KDM Role', p.contact2Role || '');
   set('KDM Email', p.contact2Email || '');
@@ -1190,7 +1208,7 @@ async function mintClientId(p) {
 const CLIENT_RECORD_SYNCED_FIELDS = new Set([
   'company', 'descriptor', 'streetAddress', 'suburb', 'state', 'postcode',
   'productInterest', 'currentSupplier', 'estimatedVolumeLitres', 'estimatedVolumePeriod',
-  'contactName', 'contactRole', 'contactEmail', 'contactPhone', 'contactMobile',
+  'contactName', 'contactRole', 'contactEmail', 'contactPhone', 'contactMobile', 'website',
   'contact2Name', 'contact2Role', 'contact2Email', 'contact2Phone',
   'contact3Label', 'contact3Name', 'contact3Role', 'contact3Email', 'contact3Phone'
 ]);
@@ -1217,6 +1235,7 @@ function applyProspectToClientRow(p, row, headers) {
   // typed into a form isn't wiped by a Tracker edit.
   if (p.contactMobile) set('Business Contact Phone', p.contactMobile);
   if (p.contactPhone) set('Business Contact Office Phone', p.contactPhone);
+  if (p.website) set('Website', p.website);
   set('KDM Name', p.contact2Name || '');
   set('KDM Role', p.contact2Role || '');
   set('KDM Email', p.contact2Email || '');
@@ -1312,6 +1331,12 @@ function callPhoneField(linkEl) {
   const cleaned = raw.replace(/[^\d+]/g, '');
   if (!cleaned) { showToast('\u26A0\uFE0F No phone number entered'); return; }
   window.location.href = 'tel:' + cleaned;
+}
+function openWebsiteField(linkEl) {
+  const input = linkEl.previousElementSibling;
+  const raw = (input?.value || '').trim();
+  if (!raw) { showToast('\u26A0\uFE0F No website entered'); return; }
+  window.open(/^https?:\/\//i.test(raw) ? raw : 'https://' + raw, '_blank');
 }
 
 // SAVE CONTACT TO PHONE (vCard) — ported from the Prospect/Client form's
@@ -1687,6 +1712,70 @@ const THROWN_BACK = 'Thrown back';
 // Already a BioBlue client: archived (kept out of research), not a sales outcome.
 const EXISTING_CLIENT = 'Existing client';
 const IMPORT_SHEET = 'Tracker Import';
+// v2.5: Previously quoted leads (old quotes that never progressed). A second
+// "Quote History" tab in the same workbook adds every quote to its lead.
+const PQ_SOURCE = 'Previously quoted';
+const QUOTE_HISTORY_SHEET = 'Quote History';
+// Michael (30 Nov 2026): a Lost company is reopened for the re-quote only when it
+// was lost on price, a competitor, timing or no reply. No current need, Other,
+// Marked N, Removed and existing clients stay out.
+const REOPEN_RE = /^(price|went with competitor|bad timing|unresponsive)\b/i;
+function pqCanReopen(m) { return m.status === 'Lost' && REOPEN_RE.test((m.lostReason || '').trim()); }
+function isPQ(p) { return !!p && p.leadSource === PQ_SOURCE; }
+function sortQuotes(qs) { return (qs || []).slice().sort((a, b) => (b.date || '').localeCompare(a.date || '')); }
+function lastQuote(p) { return sortQuotes(p.quotes)[0] || null; }
+function mergeQuotes(a, b) {
+  const out = new Map();
+  [...(a || []), ...(b || [])].forEach(q => {
+    if (!q || !q.quoteNo) return;
+    const cur = out.get(q.quoteNo) || {};
+    out.set(q.quoteNo, { quoteNo: q.quoteNo, date: cur.date || q.date || '', product: cur.product || q.product || '', price: cur.price || q.price || '', file: cur.file || q.file || '' });
+  });
+  return sortQuotes([...out.values()]);
+}
+// Copies the re-quote details from src onto an existing lead (never its status).
+function pqAttachTo(k, src) {
+  k.leadSource = PQ_SOURCE;
+  if (src.campaign) k.campaign = src.campaign;
+  ['priorOutcome', 'campaignCheck', 'campaignNotes'].forEach(f => { if (src[f] && !k[f]) k[f] = src[f]; });
+  k.quotes = mergeQuotes(k.quotes, src.quotes);
+}
+// Spreadsheet dates arrive as an Excel serial (xlsx), or as typed text (paste).
+function isoDateFrom(v) {
+  const s = (v === null || v === undefined ? '' : String(v)).trim();
+  if (!s) return '';
+  if (/^\d{5}(\.\d+)?$/.test(s)) {
+    const n = parseFloat(s);
+    if (n > 20000 && n < 80000) return new Date(Date.UTC(1899, 11, 30) + Math.round(n) * 86400000).toISOString().slice(0, 10);
+  }
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  m = s.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})$/);   // Australian day/month/year
+  if (m) return `${m[3].length === 2 ? '20' + m[3] : m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+  m = s.match(/^(\d{1,2})\s+([A-Za-z]{3})[a-z]*\.?,?\s+(\d{4})$/);
+  const mon = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+  if (m && mon[m[2].toLowerCase()]) return `${m[3]}-${String(mon[m[2].toLowerCase()]).padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+  return '';
+}
+const QH_COLUMNS = {
+  company: ['company', 'companyname'], quoteNo: ['quote', 'quoteno', 'quotenumber'], date: ['quotedate', 'date'],
+  product: ['product', 'productquoted'], price: ['pricequotedreferenceonly', 'pricequoted', 'price'],
+  file: ['quotefilefullwindowspath', 'quotefile', 'file']
+};
+function quoteHistoryMap(rows) {
+  const map = new Map();
+  (rows || []).forEach(r => {
+    const byKey = {};
+    Object.keys(r).forEach(h => { byKey[normKey(h)] = (r[h] === null || r[h] === undefined) ? '' : String(r[h]).trim(); });
+    const get = f => { for (const a of QH_COLUMNS[f]) { if (byKey[a]) return byKey[a]; } return ''; };
+    const company = get('company'), quoteNo = get('quoteNo').toUpperCase();
+    if (!company || !quoteNo) return;
+    const k = coKey(company);
+    if (!map.has(k)) map.set(k, { company, quotes: [] });
+    map.get(k).quotes.push({ quoteNo, date: isoDateFrom(get('date')), product: get('product'), price: get('price'), file: get('file') });
+  });
+  return map;
+}
 // Targeted = put on the Pipeline by hand, no contact made yet.
 const PIPELINE_STATUSES = ['Targeted','Contacted','Engaged','Quoted','Negotiating','Won'];
 
@@ -1718,7 +1807,13 @@ const IMPORT_COLUMNS = {
   businessType: ['businesstype','industry','category','type'],
   researchGrade: ['grade','rank'],
   researchWhy: ['why','reason','whyworthacall'],
-  researchSource: ['sourceurl','source']
+  researchSource: ['sourceurl','source'],
+  // v2.5: other contact and Previously quoted columns
+  contact3Name: ['othercontactname'], contact3Role: ['othercontactrole'], contact3Phone: ['othercontactphone'], contact3Email: ['othercontactemail'],
+  leadSource: ['leadsource'], campaign: ['campaign','campaigntag'], priorOutcome: ['campaignstatus','prioroutcome'],
+  lastQuoteNo: ['lastquote','lastquoteno','lastquotenumber'], lastQuoteDate: ['lastquotedate'],
+  quoteProduct: ['productquoted','quotedproduct'], quotePrice: ['pricequotedreferenceonly','pricequoted'], quoteFile: ['quotefile','quotefilelink'],
+  campaignCheck: ['checkbeforecampaign'], campaignNotes: ['datanotes']
 };
 const DESCRIPTORS = ['Depot','Mine','Office','Other','Outside Payment Terminal (Unmanned)','Port','Reseller Customer Site','Service Station','Site','Store','Terminal','Warehouse','Workshop','Yard'];
 
@@ -1743,8 +1838,26 @@ function rowToLead(row) {
     researchGrade: get('researchGrade').toUpperCase().slice(0, 1), researchWhy: get('researchWhy'), researchSource: get('researchSource'),
     activity: [], nextFollowUp: null, lostReason: null, createdDate: todayStr(), clientId: null
   };
+  if (get('contact3Name') || get('contact3Phone') || get('contact3Email')) {
+    p.contact3Label = 'Other contact';
+    p.contact3Name = get('contact3Name'); p.contact3Role = get('contact3Role'); p.contact3Phone = get('contact3Phone'); p.contact3Email = get('contact3Email');
+  }
+  // v2.5: Previously quoted. Old prices are kept as text, for reference only.
+  if (/previous/i.test(get('leadSource'))) {
+    p.leadSource = PQ_SOURCE;
+    p.campaign = get('campaign');
+    p.priorOutcome = get('priorOutcome');
+    p.campaignCheck = get('campaignCheck');
+    p.campaignNotes = get('campaignNotes');
+    p.quotes = [];
+    const qn = get('lastQuoteNo').toUpperCase();
+    if (qn) p.quotes.push({ quoteNo: qn, date: isoDateFrom(get('lastQuoteDate')), product: get('quoteProduct'), price: get('quotePrice'), file: get('quoteFile') });
+  }
   const keep = !flag.startsWith('N');   // Y, blank, anything else = import; N / No = throw back
-  if (keep) {
+  if (keep && isPQ(p)) {
+    const q = p.quotes[0];
+    p.activity.push({ date: todayStr(), type: 'note', text: `Imported as previously quoted${p.campaign ? ' (' + p.campaign + ')' : ''}${q ? ' \u2014 last quote ' + q.quoteNo + (q.date ? ', ' + q.date : '') : ''}${p.priorOutcome && !/never/i.test(p.priorOutcome) ? ' \u2014 was ' + p.priorOutcome : ''}` });
+  } else if (keep) {
     p.activity.push({ date: todayStr(), type: 'note', text: `Imported from research${p.researchGrade ? ' (grade ' + p.researchGrade + ')' : ''}${p.researchWhy ? ' — ' + p.researchWhy : ''}${p.researchSource ? ' — ' + p.researchSource : ''}` });
   } else {
     p.status = THROWN_BACK;
@@ -1769,7 +1882,7 @@ async function importResearchFile(input) {
 
 // Shared by the file import and the paste import: rows = objects keyed by
 // the header row. Returns true when leads were saved.
-async function importResearchRows(rows, sourceLabel) {
+async function importResearchRows(rows, sourceLabel, historyRows) {
     if (isAddressUpdate(rows)) return importAddressUpdate(rows, sourceLabel);
     const ok = await ensureConnected();   // merge the latest Drive copy first, so duplicate checks are current
     if (!ok) throw new Error('Could not connect to Drive');
@@ -1780,7 +1893,7 @@ async function importResearchRows(rows, sourceLabel) {
     if (clientNamesCache.date !== todayStr()) { try { await loadClientNames(); } catch (e) {} }
     const pool = allLeads().filter(p => p.company && p.status !== TENDER).map(p => ({ p, sig: leadSig(p) }));
     const csigs = clientSigs();
-    const kept = [], thrown = [], skipped = [], merges = [], clientSkips = [], similar = [];
+    const kept = [], thrown = [], skipped = [], merges = [], clientSkips = [], similar = [], reopens = [];
     let noName = 0;
     rows.forEach(r => {
       const { p, keep } = rowToLead(r);
@@ -1790,9 +1903,11 @@ async function importResearchRows(rows, sourceLabel) {
       const same = pool.filter(x => matchLevel(sig, x.sig) === 'same').reduce((best, x) => !best ? x : (pickKeeper(best.p, x.p)[0] === best.p ? best : x), null);
       if (same) {
         const m = same.p;
-        const inFile = kept.includes(m) || thrown.includes(m) || merges.some(x => x.keeper === m);
+        const inFile = kept.includes(m) || thrown.includes(m) || merges.some(x => x.keeper === m) || reopens.some(x => x.keeper === m);
+        // v2.5: a re-quote lead that was Lost on price / competitor / timing / no reply comes back to Cold.
+        if (!inFile && keep && isPQ(p) && pqCanReopen(m)) { reopens.push({ keeper: m, src: p, plan: planMerge(m, p) }); return; }
         if (inFile || m.status === THROWN_BACK || m.status === REMOVED || m.status === 'Lost' || m.status === EXISTING_CLIENT || !keep) {
-          skipped.push(`${p.company} (${inFile ? 'twice in this file' : m.status === THROWN_BACK ? 'marked N before' : m.status === REMOVED ? 'removed before' : m.status === 'Lost' ? 'marked Lost' : m.status === EXISTING_CLIENT ? 'already a BioBlue client' : 'already in Tracker'})`);
+          skipped.push(`${p.company} (${inFile ? 'twice in this file' : m.status === THROWN_BACK ? 'marked N before' : m.status === REMOVED ? 'removed before' : m.status === 'Lost' ? 'marked Lost' + (m.lostReason ? ': ' + m.lostReason : '') : m.status === EXISTING_CLIENT ? 'already a BioBlue client' : 'already in Tracker'})`);
           return;
         }
         const plan = planMerge(m, p);
@@ -1807,19 +1922,39 @@ async function importResearchRows(rows, sourceLabel) {
       (keep ? kept : thrown).push(p);
     });
 
-    if (!kept.length && !thrown.length && !merges.length) {
+    // v2.5: the Quote History tab adds every quote to its lead (matched by company name).
+    const histMap = quoteHistoryMap(historyRows);
+    const pqIn = [...kept, ...merges.map(x => x.src), ...reopens.map(x => x.src)].filter(isPQ);
+    const histUsed = new Set();
+    let histCount = 0;
+    pqIn.forEach(p => {
+      const h = histMap.get(coKey(p.company));
+      if (!h) return;
+      histUsed.add(coKey(p.company));
+      histCount += h.quotes.length;
+      // The history tab holds each quote's own price; the lead row's price is used only if no quote has one.
+      let q = mergeQuotes(h.quotes, (p.quotes || []).filter(x => !h.quotes.some(y => y.quoteNo === x.quoteNo)));
+      if (!q.some(x => x.price) && (p.quotes || []).some(x => x.price)) q = mergeQuotes(q, p.quotes);
+      p.quotes = q;
+    });
+    const histOrphans = [...histMap.entries()].filter(([k]) => !histUsed.has(k)).map(([, h]) => h.company);
+    const pqKept = kept.filter(isPQ).length;
+    if (!kept.length && !thrown.length && !merges.length && !reopens.length) {
       alert(`Nothing new to import from ${sourceLabel}.` + (skipped.length ? `\n\nSkipped ${skipped.length}:\n${skipped.slice(0, 10).join('\n')}` : '') + (clientSkips.length ? `\n\nAlready with BioBlue (skipped) ${clientSkips.length}:\n${clientSkips.slice(0, 10).join('\n')}` : ''));
       return false;
     }
     const noState = kept.filter(p => !p.state).length;
     const cov = (f) => kept.filter(f).length;
     const coverage = kept.length
-      ? `\nOf the ${kept.length} to import: ${cov(p => p.streetAddress)} have a street address, ${cov(p => p.contactPhone || p.kdmPhone)} a phone, ${cov(p => p.kdmName || p.contactName)} a named contact.\n`
+      ? `\nOf the ${kept.length} to import: ${cov(p => p.streetAddress)} have a street address, ${cov(p => p.contactPhone || p.contactMobile || p.contact2Phone)} a phone, ${cov(p => p.contact2Name || p.contactName)} a named contact.\n`
       : '';
     const msg =
       `From ${sourceLabel}, assigned to ${currentBDM}:\n\n` +
       `• Import as Cold leads (Y): ${kept.length}\n` +
       `• Not imported, kept out of future research (N): ${thrown.length}\n` +
+      (pqKept ? `   (of the Cold leads, ${pqKept} are Previously quoted)\n` : '') +
+      (reopens.length ? `• Reopened into Cold for the re-quote (were Lost on price, competitor, timing or no reply): ${reopens.length}\n   ${reopens.slice(0, 6).map(x => `${x.keeper.company} (was Lost: ${x.keeper.lostReason})`).join('\n   ')}${reopens.length > 6 ? `\n   ...and ${reopens.length - 6} more` : ''}\n` : '') +
+      (historyRows ? `• Quote history: ${histCount} quote${histCount !== 1 ? 's' : ''} attached${histOrphans.length ? `; no matching lead for ${histOrphans.length}: ${histOrphans.slice(0, 4).join(', ')}${histOrphans.length > 4 ? '...' : ''}` : ''}\n` : '') +
       (merges.length ? `• Already in the Tracker \u2014 new details added to them: ${merges.length}\n   ${merges.slice(0, 6).map(x => `${x.keeper.company}: ${x.plan.adds.length ? x.plan.adds.join(', ') : 'nothing new'}`).join('\n   ')}${merges.length > 6 ? `\n   ...and ${merges.length - 6} more` : ''}\n` : '') +
       (clientSkips.length ? `• Already with BioBlue \u2014 not imported: ${clientSkips.length}\n   ${clientSkips.slice(0, 6).join('\n   ')}${clientSkips.length > 6 ? `\n   ...and ${clientSkips.length - 6} more` : ''}\n` : '') +
       (skipped.length ? `• Skipped, already known: ${skipped.length}\n   ${skipped.slice(0, 6).join('\n   ')}${skipped.length > 6 ? `\n   ...and ${skipped.length - 6} more` : ''}\n` : '') +
@@ -1832,8 +1967,14 @@ async function importResearchRows(rows, sourceLabel) {
     if (!confirm(msg)) { showToast('Import cancelled — nothing changed'); return false; }
 
     const added = [...kept, ...thrown];
-    const mergeBackup = merges.map(x => [x.keeper, JSON.stringify(x.keeper)]);
+    const mergeBackup = [...merges, ...reopens].map(x => [x.keeper, JSON.stringify(x.keeper)]);
     merges.forEach(x => applyMerge(x.keeper, x.src, x.plan, `from research (${sourceLabel})`));
+    reopens.forEach(x => {
+      const k = x.keeper, was = k.lostReason;
+      applyMerge(k, x.src, x.plan, `from ${sourceLabel}`);
+      k.status = 'New Lead'; k.lostReason = null; k.lostDate = null;
+      k.activity.push({ date: todayStr(), type: 'note', text: `Reopened for ${k.campaign || 're-quote'} by ${currentBDM} (was Lost: ${was})` });
+    });
     prospects = [...added, ...prospects];
     const saved = await saveTracker();
     if (!saved) {
@@ -1842,12 +1983,13 @@ async function importResearchRows(rows, sourceLabel) {
       mergeBackup.forEach(([k, json]) => { Object.keys(k).forEach(f => delete k[f]); Object.assign(k, JSON.parse(json)); });
       render(); alert('Import could not be saved to Drive, so nothing was changed. Tap Load and try again.'); return false;
     }
-    const mergedMoved = merges.map(x => x.keeper).filter(k => k.streetAddress && !hasCoords(k));
+    const mergedMoved = [...merges, ...reopens].map(x => x.keeper).filter(k => k.streetAddress && !hasCoords(k));
     if (mergedMoved.length) geocodeMissing(mergedMoved).then(n => { if (n) saveTracker(); }).catch(() => {});
-    if (kept.length) setViewMode('cold'); else render();
+    if (pqKept || reopens.length) { pqOnly = true; if (coldSort === 'oldest') coldSort = 'quote'; const cs = document.getElementById('coldSort'); if (cs) cs.value = coldSort; }
+    if (kept.length || reopens.length) setViewMode('cold'); else render();
     // Place the new leads on the map now, at the desk, so Near me works straight away in the field.
     if (kept.length) geocodeMissing(kept).then(n => { if (n) saveTracker(); }).catch(() => {});
-    showToast(`\u2705 ${kept.length} lead${kept.length !== 1 ? 's' : ''} added to Cold${merges.length ? `, ${merges.length} existing lead${merges.length !== 1 ? 's' : ''} updated` : ''}`);
+    showToast(`\u2705 ${kept.length} lead${kept.length !== 1 ? 's' : ''} added to Cold${reopens.length ? `, ${reopens.length} reopened` : ''}${merges.length ? `, ${merges.length} existing lead${merges.length !== 1 ? 's' : ''} updated` : ''}`);
     return true;
 }
 
@@ -2266,6 +2408,9 @@ function addrKey(street, suburb) {
   return st && !/^pobox/.test(st) ? st + '|' + normKey(suburb) : '';
 }
 function leadPhones(p) { return [p.contactPhone, p.contactMobile, p.contact2Phone].map(phoneKey).filter(Boolean); }
+// v2.5: an identical email address also means the same business.
+function emailKey(v) { const e = (v || '').toString().trim().toLowerCase(); return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) ? e : ''; }
+function leadEmails(p) { return [p.contactEmail, p.contact2Email, p.contact3Email].map(emailKey).filter(Boolean); }
 // Compare a lead-like {company, suburb, state, streetAddress, phones} with another.
 function matchLevel(a, b) {
   const ka = coKey(a.company), kb = coKey(b.company);
@@ -2273,13 +2418,14 @@ function matchLevel(a, b) {
   const subA = normKey(a.suburb), subB = normKey(b.suburb);
   if (ka === kb && (!subA || !subB || subA === subB)) return 'same';
   if (a.phones.length && b.phones.some(x => a.phones.includes(x))) return 'same';
+  if (a.emails && a.emails.length && (b.emails || []).some(x => a.emails.includes(x))) return 'same';
   if (a.addr && a.addr === b.addr) return 'same';
   if (ka === kb) return 'possible';
   const [short, long] = ka.length <= kb.length ? [ka, kb] : [kb, ka];
   if (short.length >= 6 && long.includes(short) && (!a.state || !b.state || a.state === b.state)) return 'possible';
   return '';
 }
-function leadSig(p) { return { company: p.company, suburb: p.suburb, state: p.state, addr: addrKey(p.streetAddress, p.suburb), phones: leadPhones(p) }; }
+function leadSig(p) { return { company: p.company, suburb: p.suburb, state: p.state, addr: addrKey(p.streetAddress, p.suburb), phones: leadPhones(p), emails: leadEmails(p) }; }
 function clientSigs() {
   const c = clientNamesCache || {};
   const own = new Set(prospects.filter(p => p.clientId).map(p => String(p.clientId)));
@@ -2288,8 +2434,8 @@ function clientSigs() {
     if (r.id && own.has(r.id)) return;            // that record IS a Tracker lead
     const label = (r.n || r.s) + (r.s && r.n && r.s !== r.n ? ' – ' + r.s : '') + (r.sub ? ` (${r.sub})` : '');
     const kind = r.cust ? 'BioBlue client' : 'in Client Records';
-    out.push({ company: r.n || r.s, suburb: r.sub, state: r.st, addr: r.a, phones: r.ph || [], label, kind });
-    if (r.s && r.n && coKey(r.s) !== coKey(r.n)) out.push({ company: r.s, suburb: r.sub, state: r.st, addr: r.a, phones: r.ph || [], label, kind });
+    out.push({ company: r.n || r.s, suburb: r.sub, state: r.st, addr: r.a, phones: r.ph || [], emails: r.em || [], label, kind });
+    if (r.s && r.n && coKey(r.s) !== coKey(r.n)) out.push({ company: r.s, suburb: r.sub, state: r.st, addr: r.a, phones: r.ph || [], emails: r.em || [], label, kind });
   });
   (c.folders || []).forEach(f => out.push({ company: f.n, suburb: f.sub, state: f.st, addr: '', phones: [], label: `${f.n}${f.s ? ' – ' + f.s : ''} (${f.sub})`, kind: 'Audits folder' }));
   return out;
@@ -2304,7 +2450,7 @@ function findClientMatch(sig, sigs) {
   return possible;
 }
 const STATUS_RANK = { 'Won': 6, 'Negotiating': 5, 'Quoted': 4, 'Engaged': 3, 'Contacted': 2, 'Targeted': 1.5, 'New Lead': 1, 'Lost': 0 };
-const AUTO_NOTE_RE = /^(Imported from research|Street address added from research|Marked N on research import|Details merged|Added to pipeline|Back to Cold)/;
+const AUTO_NOTE_RE = /^(Imported from research|Imported as previously quoted|Reopened for|Street address added from research|Marked N on research import|Details merged|Added to pipeline|Back to Cold)/;
 function realActivity(p) { return (p.activity || []).filter(a => a.type !== 'note' || !AUTO_NOTE_RE.test(a.text || '')).length; }
 function pickKeeper(a, b) {
   const score = p => [STATUS_RANK[p.status] ?? -1, p.clientId ? 1 : 0, realActivity(p)];
@@ -2353,6 +2499,7 @@ function planMerge(keeper, src) {
 }
 function applyMerge(keeper, src, plan, how) {
   Object.assign(keeper, plan.fills);
+  if (isPQ(src) || (src.quotes && src.quotes.length)) pqAttachTo(keeper, src);   // v2.5: quote history travels with the merge
   if (plan.fills.streetAddress || plan.fills.suburb) { delete keeper.lat; delete keeper.lng; delete keeper.geoAddr; delete keeper.geoFailed; delete keeper.geoApprox; }
   const today = todayStr();
   const moved = (src.activity || []).filter(a => a.type !== 'note' || !AUTO_NOTE_RE.test(a.text || ''));
@@ -2482,8 +2629,9 @@ async function loadClientNames() {
       if (!nm && !site) return;
       const phones = ['Business Contact Phone', 'Business Contact Office Phone', 'KDM Phone', 'Logistics Phone', 'Admin Contact Phone', 'Contact Mobile', 'Other Contact Phone']
         .map(h => phoneKey(r[h])).filter(Boolean);
+      const emails = ['Business Contact Email', 'KDM Email', 'Logistics Email', 'Admin Contact Email', 'Other Contact Email'].map(h => emailKey(r[h])).filter(Boolean);
       recs.push({ id: String(r['Client ID'] || ''), n: nm, s: site, sub: String(r['Suburb'] || ''), st: String(r['State'] || ''),
-        a: addrKey(r['Street Address'], r['Suburb']), ph: [...new Set(phones)], cust: !!String(r['Customer \u2713'] || '').trim() });
+        a: addrKey(r['Street Address'], r['Suburb']), ph: [...new Set(phones)], em: [...new Set(emails)], cust: !!String(r['Customer \u2713'] || '').trim() });
     });
     // Client folders in the BioBlue Audits Drive folder ("Company – Site (Suburb, STATE)").
     const folders = [];
@@ -2694,12 +2842,15 @@ function toggleTypeFilter(key) { typeFilter.has(key) ? typeFilter.delete(key) : 
 function clearTypeFilter() { typeFilter.clear(); render(); }
 
 // ---- Cold list sorting
-const COLD_SORT_LABELS = { oldest: 'oldest first', grade: 'grade A first', suburb: 'by suburb', company: 'by company', type: 'by business type' };
+const COLD_SORT_LABELS = { oldest: 'oldest first', grade: 'grade A first', suburb: 'by suburb', company: 'by company', type: 'by business type', quote: 'oldest quote first', volume: 'largest volume first' };
+function annualLitres(p) { const v = parseFloat(p.estimatedVolumeLitres) || 0; return p.estimatedVolumePeriod === 'annum' ? v : v * 12; }
 function coldComparator() {
   const byCreated = (a, b) => (a.createdDate || '').localeCompare(b.createdDate || '');
   const byText = f => (a, b) => (a[f] || ' ').localeCompare(b[f] || ' ') || byCreated(a, b);
   if (coldSort === 'grade') return (a, b) => (a.researchGrade || 'Z').localeCompare(b.researchGrade || 'Z') || byCreated(a, b);
   if (coldSort === 'suburb') return byText('suburb');
+  if (coldSort === 'quote') return (a, b) => ((lastQuote(a) || {}).date || '9999').localeCompare((lastQuote(b) || {}).date || '9999') || byCreated(a, b);
+  if (coldSort === 'volume') return (a, b) => annualLitres(b) - annualLitres(a) || byCreated(a, b);
   if (coldSort === 'company') return (a, b) => (a.company || '').localeCompare(b.company || '');
   if (coldSort === 'type') return (a, b) => {
     const ia = BUSINESS_TYPES.findIndex(t => t.name === a.businessType), ib = BUSINESS_TYPES.findIndex(t => t.name === b.businessType);
@@ -2708,6 +2859,15 @@ function coldComparator() {
   return byCreated;
 }
 function setColdSort(v) { coldSort = COLD_SORT_LABELS[v] ? v : 'oldest'; render(); }
+// v2.5: the "Previously quoted" chip at the top of Cold.
+function setPqOnly(on) {
+  pqOnly = !!on;
+  if (pqOnly && coldSort === 'oldest') coldSort = 'quote';
+  else if (!pqOnly && coldSort === 'quote') coldSort = 'oldest';
+  const cs = document.getElementById('coldSort');
+  if (cs) cs.value = coldSort;
+  render();
+}
 
 // =====================================================================
 // TODAY'S PLAN — each BDM's own list for the day. A lead is in it when
@@ -2897,7 +3057,8 @@ async function importWorkbook(wb, label) {
   let leadsDone = false, tenders = 0;
   if (hasLeadSheet) {
     const sheetName = pickImportSheet(wb);
-    leadsDone = await importResearchRows(sheets.find(x => x.n === sheetName).rows, `"${label}"`);
+    const hist = sheets.find(x => normKey(x.n) === normKey(QUOTE_HISTORY_SHEET));
+    leadsDone = await importResearchRows(sheets.find(x => x.n === sheetName).rows, `"${label}"`, hist ? hist.rows : null);
   }
   if (tenderSheet) tenders = await importTenders(tenderSheet.rows);
   return leadsDone || tenders > 0;
@@ -2968,7 +3129,7 @@ async function clearColdList() {
   if (!ok) { showToast('\u26A0\uFE0F Could not connect to Drive \u2014 tap Load first'); return; }
   const mine = p => (p.bdm || '') === currentBDM;
   // Auto notes written by imports don't count as being worked; calls, emails, visits and your own notes do.
-  const untouched = p => !p.clientId && p.planDate !== todayStr() && !realActivity(p);
+  const untouched = p => !p.clientId && p.planDate !== todayStr() && !realActivity(p) && !isPQ(p);   // v2.5: Previously quoted leads are kept
   const cold = prospects.filter(p => mine(p) && p.status === 'New Lead' && untouched(p));
   const keptCold = prospects.filter(p => mine(p) && p.status === 'New Lead' && !untouched(p)).length;
   const removed = prospects.filter(p => mine(p) && p.status === REMOVED && !p.clientId);
@@ -2976,7 +3137,7 @@ async function clearColdList() {
   const msg = `Clear ${currentBDM}'s Cold list?\n\n` +
     `\u2022 Delete ${cold.length} untouched Cold lead${cold.length !== 1 ? 's' : ''}\n` +
     (removed.length ? `\u2022 Forget ${removed.length} lead${removed.length !== 1 ? 's' : ''} removed earlier (so research can find them again)\n` : '') +
-    (keptCold ? `\u2022 Keep ${keptCold} Cold lead${keptCold !== 1 ? 's' : ''} you've already worked (call, email, visit, your own note, Client ID or today's plan)\n` : '') +
+    (keptCold ? `\u2022 Keep ${keptCold} Cold lead${keptCold !== 1 ? 's' : ''} you've already worked or Previously quoted (call, email, visit, your own note, Client ID, today's plan or re-quote campaign)\n` : '') +
     `\nPipeline leads, tenders and other BDMs' leads are not touched. This can't be undone.\n\nGo ahead?`;
   if (!confirm(msg)) { showToast('Nothing cleared'); return; }
   const gone = new Set([...cold, ...removed]);
@@ -3296,7 +3457,7 @@ function toggleAdminTools() {
   document.getElementById('adminChevron').innerHTML = open ? '&#9662;' : '&#9656;';
 }
 
-const NL_FIELDS = ['nlCompany','nlContactName','nlContactRole','nlContactMobile','nlContactPhone','nlContactEmail','nlStreet','nlSuburb','nlPostcode','nlScanText'];
+const NL_FIELDS = ['nlCompany','nlContactName','nlContactRole','nlContactMobile','nlContactPhone','nlContactEmail','nlWebsite','nlStreet','nlSuburb','nlPostcode','nlScanText'];
 function addNewLead(toPipeline) {
   const v = id => document.getElementById(id).value.trim();
   const company = v('nlCompany');
@@ -3312,6 +3473,7 @@ function addNewLead(toPipeline) {
     contactMobile: v('nlContactMobile'),
     contactPhone: v('nlContactPhone'),
     contactEmail: v('nlContactEmail'),
+    website: v('nlWebsite'),
     streetAddress: v('nlStreet'),
     suburb: v('nlSuburb'),
     postcode: v('nlPostcode'),
@@ -3323,14 +3485,14 @@ function addNewLead(toPipeline) {
     clientId: null
   };
   // v2.3: drop empty optional fields so the lead looks the same as before when not used
-  ['contactRole','contactMobile','streetAddress','suburb','postcode'].forEach(k => { if (!p[k]) delete p[k]; });
+  ['contactRole','contactMobile','website','streetAddress','suburb','postcode'].forEach(k => { if (!p[k]) delete p[k]; });
   if (toPipeline) p.pipelineAddedDate = todayStr();
   // v2.3: warn before adding something already in the Tracker or Client Records
   const dupe = newLeadDuplicate(p);
   if (dupe && !confirm(`Possible duplicate:\n${dupe}\n\nAdd anyway?`)) { showToast('Not added \u2014 nothing changed'); return; }
   const fromScan = cardScanUsed;
   if (fromScan) {
-    const sw = (cardScanWebsite || '').trim();
+    const sw = (p.website || '').trim();
     p.activity.push({ date: todayStr(), type: 'note', text: `Added from business card scan (${currentBDM})` + (sw ? ` \u2014 website ${sw}` : '') });
   }
   prospects.unshift(p);
@@ -3369,9 +3531,9 @@ function newLeadDuplicate(p) {
 // into a box; parseCardText sorts it into the Add new lead fields. Always
 // a best guess — the fields stay editable and nothing saves until Add.
 // =====================================================================
-let cardScanUsed = false, cardScanWebsite = '';
+let cardScanUsed = false;
 function resetCardScan() {
-  cardScanUsed = false; cardScanWebsite = '';
+  cardScanUsed = false;
   document.getElementById('scanBox').classList.remove('open');
 }
 
@@ -3515,11 +3677,10 @@ function fillFromCard(manual) {
   if (!text.trim()) { if (manual) showToast('Scan or paste the card text first'); return; }
   const r = parseCardText(text);
   const map = { nlCompany: r.company, nlContactName: r.name, nlContactRole: r.role, nlContactMobile: r.mobile, nlContactPhone: r.office,
-    nlContactEmail: r.email, nlStreet: r.street, nlSuburb: r.suburb, nlPostcode: r.postcode };
+    nlContactEmail: r.email, nlWebsite: r.website, nlStreet: r.street, nlSuburb: r.suburb, nlPostcode: r.postcode };
   let n = 0;
   Object.keys(map).forEach(id => { if (map[id]) { document.getElementById(id).value = map[id]; n++; } });
   if (r.state) { document.getElementById('nlState').value = r.state; n++; }
-  cardScanWebsite = r.website || '';
   if (n) cardScanUsed = true;
   showToast(n ? 'Card read \u2014 check the details, then Add' : 'Couldn\u2019t read that \u2014 type the details in');
 }
@@ -3952,6 +4113,7 @@ function promoteToClient(id) {
     contactPhone: p.contactMobile || '',          // Prospect form: Mobile
     contactOfficePhone: p.contactPhone || '',     // Prospect form: Office phone
     contactEmail: p.contactEmail || '',
+    website: p.website || '',
     state: p.state || '',
     trackerId: p.id
   });
@@ -4155,6 +4317,7 @@ function renderActiveFilters(resultCount) {
   const chips = [];
   stageFilter.forEach(st => chips.push({ k: 'stage:' + st, label: st }));
   typeFilter.forEach(t => { const ti = typeInfo(t); chips.push({ k: 'type:' + t, label: t === '__none' ? 'No type yet' : t, color: ti ? ti.color : null }); });
+  if (pqOnly && viewMode === 'cold') chips.push({ k: 'pq', label: 'Previously quoted' });
   // Mine / Team toggle. A single other BDM (picked in Filters) shows as their name with a ✕ back to Mine.
   const seg = document.getElementById('bdmSeg');
   if (seg) seg.innerHTML = (bdmFilter === currentBDM || bdmFilter === 'ALL')
@@ -4178,15 +4341,17 @@ function setBdmView(v) {
 function clearFilter(k) {
   if (k && k.startsWith('stage:')) stageFilter.delete(k.slice(6));
   else if (k && k.startsWith('type:')) typeFilter.delete(k.slice(5));
+  else if (k === 'pq') { setPqOnly(false); return; }
   render();
 }
 // v1.8: anything narrowing the list away from the default (Just Me, every
 // state, stage and type, no search).
 function anyFilterOn() {
-  return stageFilter.size > 0 || typeFilter.size > 0 || stateFilter.size > 0 || !!searchFilter || bdmFilter !== currentBDM;
+  return stageFilter.size > 0 || typeFilter.size > 0 || stateFilter.size > 0 || !!searchFilter || bdmFilter !== currentBDM || (pqOnly && viewMode === 'cold');
 }
 function clearAllFilters() {
   bdmFilter = currentBDM; stageFilter.clear(); typeFilter.clear();
+  if (pqOnly) { pqOnly = false; if (coldSort === 'quote') coldSort = 'oldest'; const cs = document.getElementById('coldSort'); if (cs) cs.value = coldSort; }
   document.getElementById('bdmFilterSelect').value = currentBDM;
   stateFilter.clear();
   try { localStorage.setItem('bb_tracker_states', '[]'); } catch (e) {}
@@ -4221,7 +4386,38 @@ function setSearchFilter(v) {
 // redraws (e.g. after logging a call), for as long as the page is open.
 const openCards = new Set();
 const cardSections = {};   // id -> { 1: bool, 2: bool, 3: bool }
-const SECTION_DEFAULTS = { 1: true, 2: false, 3: true };
+const SECTION_DEFAULTS = { 1: true, 2: false, 3: true, 4: false };
+// v2.5: Previously quoted badge and quote history. Old prices are reference only.
+function shortPrice(s) { const t = (s || '').split(/;|\(/)[0].trim(); return t.length > 30 ? t.slice(0, 29) + '\u2026' : t; }
+function monthYear(d) { return d ? new Date(d + 'T00:00:00').toLocaleDateString('en-AU', { month: 'short', year: 'numeric' }) : ''; }
+function agoText(d) {
+  if (!d) return '';
+  const days = daysBetween(d, todayStr());
+  if (days < 0) return '';
+  if (days < 14) return `${days} day${days !== 1 ? 's' : ''} ago`;
+  if (days < 45) return `${Math.round(days / 7)} weeks ago`;
+  const m = Math.round(days / 30.44);
+  return m < 24 ? `${m} months ago` : `${Math.floor(m / 12)} years ago`;
+}
+function pqBadgeHtml(p) {
+  if (!isPQ(p)) return '';
+  const qs = sortQuotes(p.quotes), q = qs[0] || {}, priced = qs.find(x => /\$\s?\d/.test(x.price || ''));
+  const bits = ['Previously quoted', q.quoteNo, monthYear(q.date), priced ? 'was ' + shortPrice(priced.price) : '', agoText(q.date)].filter(Boolean);
+  const prior = p.priorOutcome && !/never/i.test(p.priorOutcome)
+    ? `<span class="pq-prior">${escapeHtml(p.priorOutcome)}${p.currentSupplier ? ' \u00B7 ' + escapeHtml(p.currentSupplier) : ''}</span>` : '';
+  return `<div class="pq-badge">${escapeHtml(bits.join(' \u00B7 '))}${prior}</div>`;
+}
+function pqHistoryHtml(p) {
+  const rows = sortQuotes(p.quotes).map(q => `<div class="pq-q">
+      <div class="pq-q-top"><b>${escapeHtml(q.quoteNo)}</b><span>${q.date ? escapeHtml(new Date(q.date + 'T00:00:00').toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' })) : 'date unknown'}</span></div>
+      ${q.product ? `<div>${escapeHtml(q.product)}</div>` : ''}
+      ${q.price ? `<div class="pq-old">Old price: ${escapeHtml(q.price)}</div>` : ''}
+      ${q.file ? `<div class="pq-file" title="${escapeHtml(q.file)}">${escapeHtml(q.file.split(/[\\/]/).pop())}</div>` : ''}
+    </div>`).join('') || '<div class="empty-note">No quotes recorded</div>';
+  const notes = [p.priorOutcome ? 'Before: ' + p.priorOutcome : '', p.campaign ? 'Campaign: ' + p.campaign : '', p.campaignCheck ? 'Check: ' + p.campaignCheck : '', p.campaignNotes ? 'Note: ' + p.campaignNotes : '']
+    .filter(Boolean).map(t => `<div class="pq-note">${escapeHtml(t)}</div>`).join('');
+  return `<div class="pq-warn">Old prices, reference only. Re-price from the base rate + freight matrix before quoting.</div>${notes}${rows}`;
+}
 function toggleCard(id) {
   const el = document.getElementById('detail-' + id);
   if (!el) return;
@@ -4307,6 +4503,7 @@ function cardHtml(p) {
       <div>
         ${bt ? `<div class="p-type" style="color:${bt.color};"><span class="type-dot" style="background:${bt.color};"></span>${escapeHtml(bt.name)}</div>` : ''}
         <div class="p-company">${routeStops.has(p.id) ? `<span class="stop-no">${routeStops.get(p.id).n}</span>` : ''}${escapeHtml(p.company)}${p.researchGrade ? `<span class="grade-badge">${escapeHtml(p.researchGrade)}</span>` : ''}${planned && viewMode !== 'today' ? '<span class="plan-flag">TODAY</span>' : ''}</div>
+        ${pqBadgeHtml(p)}
         ${p.geoApprox ? '<div class="geo-warn">&#9888; Check address \u2014 the map only found the suburb</div>' : ''}
         <div class="p-meta">${[p.suburb ? escapeHtml(p.suburb) : '', stateFilter.size !== 1 ? (p.state || '') : '', p.bdm && p.bdm !== currentBDM ? escapeHtml(p.bdm) : '', p.contactName ? escapeHtml(p.contactName) : ''].filter(Boolean).join(' · ')}</div>
         ${routeStops.has(p.id) ? `<div class="leg-line">≈ ${routeStops.get(p.id).km < 10 ? routeStops.get(p.id).km.toFixed(1) : Math.round(routeStops.get(p.id).km)} km from ${routeStops.get(p.id).n === 1 ? escapeHtml(routeInfo.origin.label) : 'stop ' + (routeStops.get(p.id).n - 1)}</div>` : ''}
@@ -4363,7 +4560,13 @@ function cardHtml(p) {
           <label>Email</label>
           <input type="text" value="${escapeHtml(p.contactEmail||'')}" onchange="updateField('${p.id}','contactEmail',this.value)">
         </div>
-        <div></div>
+        <div>
+          <label>Website</label>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <input type="text" value="${escapeHtml(p.website||'')}" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" onchange="updateField('${p.id}','website',this.value)" style="flex:1;">
+            <a href="#" onclick="openWebsiteField(this);return false;" title="Open website" style="flex-shrink:0;width:34px;height:34px;display:flex;align-items:center;justify-content:center;border-radius:8px;border:1.5px solid rgba(255,255,255,0.2);background:rgba(96,165,250,0.12);color:#60A5FA;text-decoration:none;font-size:15px;">\uD83C\uDF10</a>
+          </div>
+        </div>
       </div>
       ${p.contactName ? `<button class="qa-btn" style="width:100%;margin-bottom:4px;" onclick="saveContactVCard('${p.id}',1)">\uD83D\uDCC7 Save Site Contact to phone</button>` : ''}
       <div class="p-field-row">
@@ -4494,6 +4697,7 @@ function cardHtml(p) {
       </div>
       ${p.contact3Name ? `<button class="qa-btn" style="width:100%;margin-bottom:4px;" onclick="saveContactVCard('${p.id}',3)">\uD83D\uDCC7 Save ${escapeHtml(p.contact3Label||'Other Contact')} to phone</button>` : ''}
       </div></div>
+      ${isPQ(p) || (p.quotes && p.quotes.length) ? secOpen(p, 4, 'Quote history', escapeHtml(`${(p.quotes || []).length} quote${(p.quotes || []).length !== 1 ? 's' : ''} \u00B7 old prices, reference only`)) + pqHistoryHtml(p) + '</div></div>' : ''}
       ${secOpen(p, 3, 'Status &amp; activity', '')}
       <div class="p-field-row">
         <div>
@@ -4942,7 +5146,10 @@ function render() {
   const active = visible.filter(p => PIPELINE_STATUSES.includes(p.status));
   const todayList = visible.filter(p => isPlannedToday(p)).sort((a, b) => (a.planAt || 0) - (b.planAt || 0));
   const lost   = prospects.concat(archive).filter(p => p.status === 'Lost' && passes(p));
-  const cold   = visible.filter(p => p.status === 'New Lead').sort(coldComparator());
+  const coldBase = visible.filter(p => p.status === 'New Lead');
+  const pqColdCount = coldBase.filter(isPQ).length;
+  if (pqOnly && !pqColdCount) pqOnly = false;   // nothing left to show under the chip
+  const cold   = (pqOnly ? coldBase.filter(isPQ) : coldBase).sort(coldComparator());
 
   // Stage strip counts reflect State/BDM/search but deliberately NOT the
   // stage filter itself — otherwise selecting one stage would zero out the
@@ -4997,7 +5204,7 @@ function render() {
 
   // Paged lists: filters above always run over every lead; only drawing is
   // capped. The cap resets when the view, a filter, search or Near me changes.
-  const pageSig = [viewMode, searchFilter, [...stateFilter].sort().join(','), bdmFilter, [...stageFilter].sort().join(','), [...typeFilter].sort().join(','), coldSort,
+  const pageSig = [viewMode, pqOnly ? 'pq' : '', searchFilter, [...stateFilter].sort().join(','), bdmFilter, [...stageFilter].sort().join(','), [...typeFilter].sort().join(','), coldSort,
     nearMode && myPos ? `${myPos.lat},${myPos.lng},${nearRadiusKm}` : ''].join('|');
   if (pageSig !== _pageSig) { _pageSig = pageSig; pageLimit = PAGE_SIZE; }
   let cardBudget = viewMode === 'today' && !(nearMode && myPos) ? Infinity : pageLimit, cardsTotal = 0;
@@ -5033,13 +5240,16 @@ function render() {
     nearHtml = (near.length ? section(label, 'near', near) : `<div class="section-label near">${label} <span class="section-count">0</span></div><div class="empty-note">Nothing in range \u2014 try a wider distance or the other tab.</div>`) +
       (unplaced ? `<div class="empty-note">${unplaced} lead${unplaced !== 1 ? 's' : ''} in this view can't be placed \u2014 add a street address or suburb.</div>` : '');
   }
-  const html = nearHtml !== null ? nearHtml : viewMode === 'today'
+  const pqRow = viewMode === 'cold' && pqColdCount
+    ? `<div class="pq-chip-row"><button class="type-chip ${pqOnly ? '' : 'active'}" onclick="setPqOnly(false)">All cold <span class="n">${coldBase.length}</span></button><button class="type-chip pq ${pqOnly ? 'active' : ''}" onclick="setPqOnly(true)">Previously quoted <span class="n">${pqColdCount}</span></button></div>`
+    : '';
+  const html = pqRow + (nearHtml !== null ? nearHtml : viewMode === 'today'
     ? (todayList.length ? routeCardHtml(todayList) : '') + section(`Today's plan \u2014 ${escapeHtml(currentBDM)}`, 'today', todayList)
     : viewMode === 'cold'
-    ? (cold.length ? `<div class="sel-row"><button class="link-btn" onclick="toggleColdSelect()">${coldSelect ? 'Cancel select' : 'Select several \u2192 Pipeline'}</button></div>` : '') + section(`Cold \u2014 not yet contacted, ${COLD_SORT_LABELS[coldSort]}`,'cold',cold)
+    ? (cold.length ? `<div class="sel-row"><button class="link-btn" onclick="toggleColdSelect()">${coldSelect ? 'Cancel select' : 'Select several \u2192 Pipeline'}</button></div>` : '') + section(pqOnly ? `Previously quoted \u2014 not yet followed up, ${COLD_SORT_LABELS[coldSort]}` : `Cold \u2014 not yet contacted, ${COLD_SORT_LABELS[coldSort]}`,'cold',cold)
     : section('Overdue','overdue',overdue) + section('Due today','today',today) +
-      section('Upcoming','upcoming',upcoming) + section('No follow-up set','nodate',nodate);
-  const filterActive = stateFilter.size > 0 || bdmFilter !== 'ALL' || stageFilter.size > 0 || !!searchFilter || typeFilter.size > 0;
+      section('Upcoming','upcoming',upcoming) + section('No follow-up set','nodate',nodate));
+  const filterActive = stateFilter.size > 0 || bdmFilter !== 'ALL' || stageFilter.size > 0 || !!searchFilter || typeFilter.size > 0 || pqOnly;
   const emptyMsg = filterActive
     ? `No prospects match ${searchFilter ? `"${searchFilter}"` : 'that filter'} — try clearing the search or switching filters.`
     : (viewMode === 'today'
