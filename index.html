@@ -238,6 +238,16 @@ body {
 .pq-badge { font-size:11px;font-weight:700;color:#FBBF24;margin-top:3px;line-height:1.35; }
 .pq-prior { display:inline-block;margin-left:6px;padding:1px 7px;border-radius:8px;background:rgba(248,113,113,0.16);color:#fca5a5;font-size:10px;font-weight:800; }
 .pq-chip-row { display:flex;gap:6px;flex-wrap:wrap;margin:0 0 10px; }
+/* v2.7: Keep deals moving — stalled / quote age */
+.p-card.stall-amber { box-shadow:0 0 0 1.5px #fbbf24; }
+.p-card.stall-red { box-shadow:0 0 0 1.5px #f87171; }
+.kd-badges { display:flex;gap:6px;flex-wrap:wrap;margin-top:5px; }
+.kd-badge { font-size:10px;font-weight:800;padding:2px 7px;border-radius:8px;background:rgba(255,255,255,0.12);color:rgba(255,255,255,0.75);white-space:nowrap; }
+.kd-badge.amber { background:rgba(251,191,36,0.16);color:#fbbf24; }
+.kd-badge.red { background:rgba(248,113,113,0.18);color:#f87171; }
+.type-chip.kd.active { border-color:#fbbf24;color:#fbbf24;background:rgba(251,191,36,0.12); }
+.quote-expired { font-size:12px;font-weight:600;color:#fecaca;background:rgba(248,113,113,0.12);border:1px solid rgba(248,113,113,0.45);border-radius:10px;padding:9px 10px;margin:0 0 10px; }
+.quote-expired .qe-btns { display:flex;gap:8px;margin-top:8px; }
 .type-chip.pq.active { border-color:#FBBF24;color:#FBBF24;background:rgba(251,191,36,0.12); }
 .pq-warn { font-size:11.5px;font-weight:700;color:#FBBF24;background:rgba(251,191,36,0.1);border:1px solid rgba(251,191,36,0.35);border-radius:8px;padding:7px 9px;margin-bottom:8px; }
 .pq-note { font-size:12px;opacity:0.8;margin-bottom:4px; }
@@ -927,8 +937,9 @@ function showToast(msg) {
 }
 function todayStr() { return new Date().toISOString().slice(0,10); }
 function addDays(dateStr, n) {
-  const d = new Date(dateStr + 'T00:00:00');
-  d.setDate(d.getDate() + n);
+  // v2.7: UTC date maths — local midnight + toISOString came out a day short east of UTC (+7 gave +6 in Perth).
+  const d = new Date(dateStr + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
   return d.toISOString().slice(0,10);
 }
 function fmtDate(dateStr) {
@@ -1445,7 +1456,10 @@ async function generateQuote(id) {
       await ensureToken();
       showToast('Setting up client record...');
       p.clientId = await mintClientId(p);
-      if (p.status === 'New Lead' || p.status === 'Targeted' || p.status === 'Contacted') p.status = 'Engaged';
+      if (p.status === 'New Lead' || p.status === 'Targeted' || p.status === 'Contacted') {
+        setStatus(p, 'Engaged');
+        if (!hasNextStep(p)) p.nextFollowUp = addDays(todayStr(), NEXT_STEP_DAYS.Engaged);   // v2.7: page leaves, so no prompt
+      }
       saveTracker();
     }
     window.location.href = `${QUOTE_BUILDER_URL}/?client=${encodeURIComponent(p.clientId)}&name=${encodeURIComponent(p.company)}`;
@@ -1538,6 +1552,7 @@ async function loadArchive() {
   if (!dl.ok) throw new Error('Archive fetch failed (' + dl.status + ')');
   const text = await dl.text();
   const driveArchive = text.trim() ? JSON.parse(text) : [];
+  backfillStageDates(driveArchive);   // v2.7
   // Keep in-memory archive records only if they hold unsaved changes.
   const unsaved = JSON.stringify(archive) !== lastArchiveJson;
   const driveIds = new Set(driveArchive.map(p => p.id));
@@ -1590,6 +1605,7 @@ async function fetchAndMergeProspects() {
   if (!dl.ok) throw new Error('Fetch failed (' + dl.status + ')');
   const text = await dl.text();
   const driveProspects = text.trim() ? JSON.parse(text) : [];
+  backfillStageDates(driveProspects);   // v2.7
   const driveIds = new Set(driveProspects.map(p => p.id));
   const localOnly = prospects.filter(p => !driveIds.has(p.id));
   prospects = [...localOnly, ...driveProspects];
@@ -1778,6 +1794,108 @@ function quoteHistoryMap(rows) {
 // Targeted = put on the Pipeline by hand, no contact made yet.
 const PIPELINE_STATUSES = ['Targeted','Contacted','Engaged','Quoted','Negotiating','Won'];
 
+// =====================================================================
+// v2.7 — KEEP DEALS MOVING: stage dates, stalled flag, next step, quote chase
+// =====================================================================
+const STALL_DAYS = { Targeted: 7, Contacted: 10, Engaged: 14, Quoted: 7, Negotiating: 7 };   // days since last touch; red at 2x
+const NEXT_STEP_DAYS = { Targeted: 7, Contacted: 7, Engaged: 7, Quoted: 3, Negotiating: 3 };
+const QUOTE_CHASE_DAYS = [3, 7, 14];   // follow-up after each touch while Quoted (14 from then on)
+const QUOTE_AMBER_DAYS = 25, QUOTE_VALID_DAYS = 30;
+const TOUCH_TYPES = ['call', 'email', 'visit'];   // notes don't count
+let healthFilter = null;   // Pipeline chips: null | 'stalled' | 'nonext'
+
+// Every status change goes through here so the stage date is always stamped.
+function setStatus(p, s) {
+  if (!p || p.status === s) return false;
+  p.status = s;
+  p.stageDate = todayStr();
+  if (s === 'Quoted' && !p.quotedDate) p.quotedDate = todayStr();
+  return true;
+}
+// Leads saved before v2.7: stage date = latest activity, else created date.
+function backfillStageDates(list) {
+  (list || []).forEach(p => {
+    if (!p) return;
+    if (!p.stageDate) {
+      const last = (p.activity || []).reduce((m, a) => (a && (a.date || '') > m) ? a.date : m, '');
+      if (last || p.createdDate) p.stageDate = last || p.createdDate;
+    }
+    if (!p.quotedDate && (p.status === 'Quoted' || p.status === 'Negotiating') && p.stageDate) p.quotedDate = p.stageDate;
+  });
+}
+function lastTouch(p) {
+  return (p.activity || []).reduce((m, a) => (a && TOUCH_TYPES.includes(a.type) && (a.date || '') > m) ? a.date : m, '');
+}
+// Days since the newer of last touch / stage change; > threshold = amber, > 2x = red.
+function stallInfo(p) {
+  const limit = STALL_DAYS[p.status];
+  if (!limit) return null;
+  const t = lastTouch(p), sd = p.stageDate || '';
+  const from = t > sd ? t : sd;
+  if (!from) return null;
+  const days = daysBetween(from, todayStr());
+  if (days <= limit) return null;
+  return { days, level: days > 2 * limit ? 'red' : 'amber' };
+}
+function quoteClock(p) { return p.requotedDate || p.quotedDate || ''; }
+function quoteAgeInfo(p) {
+  if (p.status !== 'Quoted' && p.status !== 'Negotiating') return null;
+  const from = quoteClock(p);
+  if (!from) return null;
+  const days = daysBetween(from, todayStr());
+  return { days, level: days > QUOTE_VALID_DAYS ? 'red' : days >= QUOTE_AMBER_DAYS ? 'amber' : '' };
+}
+function hasNextStep(p) { return !!p.nextFollowUp && p.nextFollowUp >= todayStr(); }
+function noNextStep(p) { return PIPELINE_STATUSES.includes(p.status) && p.status !== 'Won' && !p.nextFollowUp; }
+function fmtDay(d) { return new Date(d + 'T00:00:00').toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' }); }
+// Soft prompt on entering a Pipeline stage (not Won) with no follow-up today or later.
+// One confirm for a batch. Caller saves. Returns true if dates were set.
+function promptNextStep(list) {
+  const need = (list || []).filter(p => p && NEXT_STEP_DAYS[p.status] && !hasNextStep(p));
+  if (!need.length) return false;
+  const d = addDays(todayStr(), NEXT_STEP_DAYS[need[0].status]);
+  const msg = need.length === 1
+    ? `No next step for ${need[0].company}.\n\nFollow up ${fmtDay(d)}?\n\nOK = set it \u00B7 Cancel = skip`
+    : `${need.length} leads have no next step.\n\nFollow up all on ${fmtDay(d)}?\n\nOK = set \u00B7 Cancel = skip`;
+  if (!confirm(msg)) return false;
+  need.forEach(p => { p.nextFollowUp = addDays(todayStr(), NEXT_STEP_DAYS[p.status]); });
+  return true;
+}
+// → Quoted: chase restarts, follow-up +3 (an earlier date already set is kept).
+function startQuoteChase(p) {
+  p.quoteChase = 0;
+  const d = addDays(todayStr(), QUOTE_CHASE_DAYS[0]);
+  if (!hasNextStep(p) || p.nextFollowUp > d) p.nextFollowUp = d;
+}
+// After a call/email/visit while Quoted: next follow-up 3 → 7 → 14 days. Returns true if set.
+function quoteChaseAfterTouch(p, type) {
+  if (p.status !== 'Quoted' || !TOUCH_TYPES.includes(type)) return false;
+  const n = p.quoteChase || 0;
+  p.nextFollowUp = addDays(todayStr(), QUOTE_CHASE_DAYS[Math.min(n, QUOTE_CHASE_DAYS.length - 1)]);
+  p.quoteChase = n + 1;
+  return true;
+}
+// Expired quote → Re-quote: restarts the 30-day clock (quotedDate stays the first-quoted date).
+async function requote(id) {
+  const p = findProspect(id);
+  if (!p) return;
+  if (!confirm(`Re-quote ${p.company}?\n\nRestarts the ${QUOTE_VALID_DAYS}-day quote clock today, sets a follow-up in ${QUOTE_CHASE_DAYS[0]} days and opens the Quote Builder.`)) return;
+  const was = quoteClock(p);
+  p.requotedDate = todayStr();
+  p.quoteChase = 0;
+  p.nextFollowUp = addDays(todayStr(), QUOTE_CHASE_DAYS[0]);
+  if (!p.activity) p.activity = [];
+  p.activity.push({ date: todayStr(), type: 'note', text: `Re-quote started by ${currentBDM}${was ? ' (previous quote ' + fmtDate(was) + ' expired)' : ''}` });
+  render();
+  const ok = await saveTracker();
+  if (!ok) { showToast('\u26A0\uFE0F Not saved yet \u2014 tap Load, then Re-quote again'); return; }
+  generateQuote(id);
+}
+function setHealthFilter(k) {
+  healthFilter = healthFilter === k ? null : k;
+  render();
+}
+
 function normKey(s) { return (s || '').toString().toLowerCase().replace(/[^a-z0-9]/g, ''); }
 function leadKey(company, suburb) { return normKey(company) + '|' + normKey(suburb); }
 
@@ -1835,7 +1953,7 @@ function rowToLead(row) {
     contactName: get('contactName'), contactRole: get('contactRole'), contactPhone: get('contactPhone'), contactMobile: get('contactMobile'), contactEmail: get('contactEmail'),
     contact2Name: get('contact2Name'), contact2Role: get('contact2Role'), contact2Phone: get('contact2Phone'), contact2Email: get('contact2Email'),
     researchGrade: get('researchGrade').toUpperCase().slice(0, 1), researchWhy: get('researchWhy'), researchSource: get('researchSource'),
-    activity: [], nextFollowUp: null, lostReason: null, createdDate: todayStr(), clientId: null
+    activity: [], nextFollowUp: null, lostReason: null, createdDate: todayStr(), stageDate: todayStr(), clientId: null
   };
   if (get('contact3Name') || get('contact3Phone') || get('contact3Email')) {
     p.contact3Label = 'Other contact';
@@ -1859,7 +1977,7 @@ function rowToLead(row) {
   } else if (keep) {
     p.activity.push({ date: todayStr(), type: 'note', text: `Imported from research${p.researchGrade ? ' (grade ' + p.researchGrade + ')' : ''}${p.researchWhy ? ' — ' + p.researchWhy : ''}${p.researchSource ? ' — ' + p.researchSource : ''}` });
   } else {
-    p.status = THROWN_BACK;
+    setStatus(p, THROWN_BACK);
     p.lostReason = 'Marked N on research import';
     p.lostDate = todayStr();
     p.activity.push({ date: todayStr(), type: 'note', text: `Marked N on research import by ${currentBDM} — excluded from future research` });
@@ -1971,7 +2089,7 @@ async function importResearchRows(rows, sourceLabel, historyRows) {
     reopens.forEach(x => {
       const k = x.keeper, was = k.lostReason;
       applyMerge(k, x.src, x.plan, `from ${sourceLabel}`);
-      k.status = 'New Lead'; k.lostReason = null; k.lostDate = null;
+      setStatus(k, 'New Lead'); k.lostReason = null; k.lostDate = null;
       k.activity.push({ date: todayStr(), type: 'note', text: `Reopened for ${k.campaign || 're-quote'} by ${currentBDM} (was Lost: ${was})` });
     });
     prospects = [...added, ...prospects];
@@ -3036,7 +3154,7 @@ async function importTenders(rows) {
     const k = tenderKey(t);
     if (!k || known.has(k)) return;
     known.add(k);
-    fresh.push(Object.assign({ id: 'TD-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7), status: TENDER, foundDate: today, foundBy: currentBDM }, t));
+    fresh.push(Object.assign({ id: 'TD-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7), status: TENDER, foundDate: today, foundBy: currentBDM, stageDate: today }, t));
   });
   if (!fresh.length) { showToast('No new tenders in this file'); return 0; }
   prospects = [...fresh, ...prospects];
@@ -3374,20 +3492,20 @@ function confirmRemoveLead() {
   const p = findProspect(_removeTargetId);
   closeRemoveModal();
   if (!p || p.clientId) return;
-  const prevStatus = p.status;
-  p.status = REMOVED;
+  const prevStatus = p.status, prevStage = p.stageDate;
+  setStatus(p, REMOVED);
   p.removedReason = reason;
   p.removedDate = todayStr();
   p.activity.push({ date: todayStr(), type: 'note', text: `Removed from Tracker by ${currentBDM} — ${reason}` });
   saveTracker();
   render();
-  showUndo(p, prevStatus);
+  showUndo(p, prevStatus, null, null, prevStage);
 }
-function showUndo(p, prevStatus, label, kind) {
+function showUndo(p, prevStatus, label, kind, prevStageDate) {
   if (_undoRemove) clearTimeout(_undoRemove.timer);
   document.getElementById('undoText').textContent = `${p.company} ${label || 'removed'}`;
   document.getElementById('undoBar').classList.add('show');
-  _undoRemove = { id: p.id, prevStatus, kind: kind || 'remove', timer: setTimeout(hideUndo, 8000) };
+  _undoRemove = { id: p.id, prevStatus, prevStageDate, kind: kind || 'remove', timer: setTimeout(hideUndo, 8000) };
 }
 function hideUndo() {
   document.getElementById('undoBar').classList.remove('show');
@@ -3397,12 +3515,14 @@ function undoRemoveLead() {
   if (!_undoRemove) return;
   const p = findProspect(_undoRemove.id);
   const prevStatus = _undoRemove.prevStatus;
+  const prevStage = _undoRemove.prevStageDate;
   const kind = _undoRemove.kind;
   clearTimeout(_undoRemove.timer);
   hideUndo();
-  if (kind === 'client') { undoExistingClient(p, prevStatus); return; }
+  if (kind === 'client') { undoExistingClient(p, prevStatus, prevStage); return; }
   if (!p || p.status !== REMOVED) return;
   p.status = prevStatus;
+  if (prevStage) p.stageDate = prevStage; else delete p.stageDate;
   delete p.removedReason; delete p.removedDate;
   p.activity.push({ date: todayStr(), type: 'note', text: `Remove undone by ${currentBDM}` });
   saveTracker();
@@ -3486,6 +3606,7 @@ function addNewLead(toPipeline) {
   // v2.3: drop empty optional fields so the lead looks the same as before when not used
   ['contactRole','contactMobile','website','streetAddress','suburb','postcode'].forEach(k => { if (!p[k]) delete p[k]; });
   if (toPipeline) p.pipelineAddedDate = todayStr();
+  p.stageDate = todayStr();   // v2.7
   // v2.3: warn before adding something already in the Tracker or Client Records
   const dupe = newLeadDuplicate(p);
   if (dupe && !confirm(`Possible duplicate:\n${dupe}\n\nAdd anyway?`)) { showToast('Not added \u2014 nothing changed'); return; }
@@ -3494,6 +3615,7 @@ function addNewLead(toPipeline) {
     const sw = (p.website || '').trim();
     p.activity.push({ date: todayStr(), type: 'note', text: `Added from business card scan (${currentBDM})` + (sw ? ` \u2014 website ${sw}` : '') });
   }
+  if (toPipeline) promptNextStep([p]);   // v2.7
   prospects.unshift(p);
   NL_FIELDS.forEach(id => document.getElementById(id).value = '');
   resetCardScan();
@@ -3876,14 +3998,17 @@ function logActivity(id, type, text) {
   p.activity.push({ date: todayStr(), type, text });
   // Bump New Lead -> Contacted automatically on first real activity.
   const wasCold = p.status === 'New Lead';
-  if (type === 'visit' && (p.status === 'New Lead' || p.status === 'Targeted' || p.status === 'Contacted')) p.status = 'Engaged';
-  else if ((p.status === 'New Lead' || p.status === 'Targeted') && (type === 'email' || type === 'call')) p.status = 'Contacted';
+  if (type === 'visit' && (p.status === 'New Lead' || p.status === 'Targeted' || p.status === 'Contacted')) setStatus(p, 'Engaged');
+  else if ((p.status === 'New Lead' || p.status === 'Targeted') && (type === 'email' || type === 'call')) setStatus(p, 'Contacted');
   // Suggest next follow-up 7 days out unless one is already set in the future.
+  // v2.7: while Quoted, a touch sets the quote chase instead (3 → 7 → 14).
+  const chased = quoteChaseAfterTouch(p, type);
   const suggested = addDays(todayStr(), 7);
-  if (!p.nextFollowUp || p.nextFollowUp < todayStr()) p.nextFollowUp = suggested;
+  if (!chased && (!p.nextFollowUp || p.nextFollowUp < todayStr())) p.nextFollowUp = suggested;
   saveTracker();
   render();
   if (wasCold && p.status !== 'New Lead') showToast(`${p.company} moved from Cold into Pipeline (${p.status})`);
+  else if (chased) showToast(`Quote chase \u2014 next follow-up ${fmtDay(p.nextFollowUp)}`);
   // Logged locally above (never lost even if this fails) — now sync to the
   // shared spreadsheet in the background so it's exportable.
   syncActivityToNotesLog(p, text);
@@ -3922,7 +4047,10 @@ function changeStatus(id, newStatus) {
   if (!p) return;
   if (newStatus === 'Lost') { openLostModal(id); return; }
   const wasWon = p.status === 'Won';
-  p.status = newStatus;
+  const changed = setStatus(p, newStatus);
+  // v2.7: → Quoted starts the quote chase (+3); other Pipeline stages get the soft next-step prompt.
+  if (changed && newStatus === 'Quoted') { startQuoteChase(p); showToast(`Quoted \u2014 chase ${fmtDay(p.nextFollowUp)}`); }
+  else if (changed) promptNextStep([p]);
   saveTracker();
   render();
   // Won is the trigger to move the Drive folder out of Prospects/ into
@@ -4062,7 +4190,7 @@ function confirmMarkLost() {
   if (!reason) { showToast('Select a reason first'); return; }
   const p = findProspect(_lostTargetId);
   if (p) {
-    p.status = 'Lost';
+    setStatus(p, 'Lost');
     p.lostReason = reason;
     p.lostDate = todayStr();
     saveTracker();
@@ -4317,6 +4445,7 @@ function renderActiveFilters(resultCount) {
   stageFilter.forEach(st => chips.push({ k: 'stage:' + st, label: st }));
   typeFilter.forEach(t => { const ti = typeInfo(t); chips.push({ k: 'type:' + t, label: t === '__none' ? 'No type yet' : t, color: ti ? ti.color : null }); });
   if (pqOnly && viewMode === 'cold') chips.push({ k: 'pq', label: 'Previously quoted' });
+  if (healthFilter && viewMode === 'pipeline') chips.push({ k: 'health', label: healthFilter === 'stalled' ? 'Stalled' : 'No next step' });   // v2.7
   // Mine / Team toggle. A single other BDM (picked in Filters) shows as their name with a ✕ back to Mine.
   const seg = document.getElementById('bdmSeg');
   if (seg) seg.innerHTML = (bdmFilter === currentBDM || bdmFilter === 'ALL')
@@ -4341,15 +4470,16 @@ function clearFilter(k) {
   if (k && k.startsWith('stage:')) stageFilter.delete(k.slice(6));
   else if (k && k.startsWith('type:')) typeFilter.delete(k.slice(5));
   else if (k === 'pq') { setPqOnly(false); return; }
+  else if (k === 'health') healthFilter = null;   // v2.7
   render();
 }
 // v1.8: anything narrowing the list away from the default (Just Me, every
 // state, stage and type, no search).
 function anyFilterOn() {
-  return stageFilter.size > 0 || typeFilter.size > 0 || stateFilter.size > 0 || !!searchFilter || bdmFilter !== currentBDM || (pqOnly && viewMode === 'cold');
+  return stageFilter.size > 0 || typeFilter.size > 0 || stateFilter.size > 0 || !!searchFilter || bdmFilter !== currentBDM || (pqOnly && viewMode === 'cold') || (!!healthFilter && viewMode === 'pipeline');
 }
 function clearAllFilters() {
-  bdmFilter = currentBDM; stageFilter.clear(); typeFilter.clear();
+  bdmFilter = currentBDM; stageFilter.clear(); typeFilter.clear(); healthFilter = null;
   if (pqOnly) { pqOnly = false; if (coldSort === 'quote') coldSort = 'oldest'; const cs = document.getElementById('coldSort'); if (cs) cs.value = coldSort; }
   document.getElementById('bdmFilterSelect').value = currentBDM;
   stateFilter.clear();
@@ -4496,8 +4626,15 @@ function cardHtml(p) {
 
   const bt = typeInfo(p.businessType);
   const planned = isPlannedToday(p);
+  const stall = stallInfo(p), qAge = quoteAgeInfo(p);   // v2.7
+  const kdHtml = stall || qAge
+    ? `<div class="kd-badges">${stall ? `<span class="kd-badge ${stall.level}">Stalled ${stall.days} d</span>` : ''}${qAge ? `<span class="kd-badge ${qAge.level}">${qAge.level === 'red' ? 'Quote expired' : `Quoted ${qAge.days} d`}</span>` : ''}</div>`
+    : '';
+  const expiredHtml = qAge && qAge.level === 'red'
+    ? `<div class="quote-expired">Quote expired \u2014 quoted ${fmtDate(quoteClock(p))}, ${qAge.days} days ago (valid ${QUOTE_VALID_DAYS}). Re-quote or mark lost?<div class="qe-btns"><button class="qa-btn" onclick="requote('${p.id}')">Re-quote</button><button class="qa-btn lost" onclick="openLostModal('${p.id}')">Mark lost</button></div></div>`
+    : '';
   return `
-  <div class="p-card" style="--accent:${accent};${bt ? `--bar:${bt.color};` : ''}" data-id="${p.id}">
+  <div class="p-card${stall ? ' stall-' + stall.level : ''}" style="--accent:${accent};${bt ? `--bar:${bt.color};` : ''}" data-id="${p.id}">
     <div class="p-card-top" onclick="toggleCard('${p.id}')">
       <div>
         ${bt ? `<div class="p-type" style="color:${bt.color};"><span class="type-dot" style="background:${bt.color};"></span>${escapeHtml(bt.name)}</div>` : ''}
@@ -4508,10 +4645,12 @@ function cardHtml(p) {
         ${routeStops.has(p.id) ? `<div class="leg-line">≈ ${routeStops.get(p.id).km < 10 ? routeStops.get(p.id).km.toFixed(1) : Math.round(routeStops.get(p.id).km)} km from ${routeStops.get(p.id).n === 1 ? escapeHtml(routeInfo.origin.label) : 'stop ' + (routeStops.get(p.id).n - 1)}</div>` : ''}
         ${nearDist.has(p.id) ? `<div class="near-line">${nearDist.get(p.id) < 10 ? nearDist.get(p.id).toFixed(1) : Math.round(nearDist.get(p.id))} km away<a href="${directionsUrl(p)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">Directions</a></div>` : ''}
         <div class="p-followup ${followUpClass}">${followUpLabel}</div>
+        ${kdHtml}
       </div>
       <div class="p-top-right">${p.status === 'New Lead' ? '' : `<div class="p-status-badge">${p.status}</div>`}${cardTopButtons(p)}</div>
     </div>
     <div class="p-detail${openCards.has(p.id) ? ' open' : ''}" id="detail-${p.id}">
+      ${expiredHtml}
       <div class="plan-row"><button class="plan-btn ${planned ? 'on' : ''}" onclick="togglePlan('${p.id}')">${planned ? '&#10003; In today\'s plan \u2014 tap to remove' : '+ Add to today\'s plan'}</button></div>
       ${secOpen(p, 1, 'Business &amp; site contact', '')}
       <div class="p-field-row">
@@ -4761,12 +4900,13 @@ function addToPipeline(ids) {
     const p = findProspect(id);
     if (!p || p.status !== 'New Lead') return;
     if (!p.activity) p.activity = [];
-    p.status = 'Targeted';
+    setStatus(p, 'Targeted');
     p.pipelineAddedDate = todayStr();
     p.activity.push({ date: todayStr(), type: 'note', text: `Added to pipeline — no contact yet (${currentBDM})` });
     moved.push(p);
   });
   if (!moved.length) { showToast('Nothing to add — only Cold leads can be added'); return; }
+  promptNextStep(moved);   // v2.7: one prompt for the batch
   saveTracker();
   render();
   showToast(moved.length === 1 ? `${moved[0].company} added to Pipeline (Targeted)` : `✅ ${moved.length} leads added to Pipeline (Targeted)`);
@@ -4775,7 +4915,7 @@ function backToCold(id) {
   const p = findProspect(id);
   if (!p || p.status !== 'Targeted' || wasContacted(p)) return;
   if (!p.activity) p.activity = [];
-  p.status = 'New Lead';
+  setStatus(p, 'New Lead');
   delete p.pipelineAddedDate;
   p.activity.push({ date: todayStr(), type: 'note', text: `Back to Cold — no contact yet (${currentBDM})` });
   saveTracker();
@@ -4810,8 +4950,8 @@ function markExistingClient(id) {
   if (!p || !canMarkExistingClient(p)) return;
   if (!confirm(`Mark "${p.company}" as already a BioBlue client?\n\nIt leaves Cold and Pipeline, moves to the archive, and research won't suggest it again. Nothing is written to Client Records.`)) return;
   if (!p.activity) p.activity = [];
-  const prevStatus = p.status;
-  p.status = EXISTING_CLIENT;
+  const prevStatus = p.status, prevStage = p.stageDate;
+  setStatus(p, EXISTING_CLIENT);
   p.existingClientDate = todayStr();
   delete p.planDate; delete p.planBy; delete p.planAt;
   delete p.emailBy; delete p.emailAt; delete emailDrafts[p.id];
@@ -4819,11 +4959,12 @@ function markExistingClient(id) {
   p.activity.push({ date: todayStr(), type: 'note', text: `Marked as an existing BioBlue client by ${currentBDM}` });
   saveTracker();
   render();
-  showUndo(p, prevStatus, 'marked as an existing client', 'client');
+  showUndo(p, prevStatus, 'marked as an existing client', 'client', prevStage);
 }
-function undoExistingClient(p, prevStatus) {
+function undoExistingClient(p, prevStatus, prevStage) {
   if (!p || p.status !== EXISTING_CLIENT) return;
   p.status = prevStatus;
+  if (prevStage) p.stageDate = prevStage; else delete p.stageDate;
   delete p.existingClientDate;
   p.activity.push({ date: todayStr(), type: 'note', text: `Existing client mark undone by ${currentBDM}` });
   saveTracker();
@@ -5050,8 +5191,8 @@ function ebSentYes(id) {
   const text = `Email sent — ${d.tpl === 'FollowUp' ? 'Follow-up email' : 'Cold intro email'}`;
   const wasCold = p.status === 'New Lead';
   p.activity.push({ date: todayStr(), type: 'email', text, email: { to: d.to, subject: d.subject, body: d.body, date: todayStr(), template: d.tpl } });
-  if (p.status === 'New Lead' || p.status === 'Targeted') p.status = 'Contacted';
-  p.nextFollowUp = addDays(todayStr(), 7);
+  if (p.status === 'New Lead' || p.status === 'Targeted') setStatus(p, 'Contacted');
+  if (!quoteChaseAfterTouch(p, 'email')) p.nextFollowUp = addDays(todayStr(), 7);   // v2.7: quote chase while Quoted
   delete p.emailBy; delete p.emailAt; delete emailDrafts[id];
   saveTracker();
   render();
@@ -5142,7 +5283,11 @@ function render() {
     return true;
   };
   const visible = prospects.filter(passes);
-  const active = visible.filter(p => PIPELINE_STATUSES.includes(p.status));
+  const activeBase = visible.filter(p => PIPELINE_STATUSES.includes(p.status));
+  // v2.7: Stalled / No next step chips (counts follow the other filters)
+  const stalledN = activeBase.filter(stallInfo).length, noNextN = activeBase.filter(noNextStep).length;
+  if ((healthFilter === 'stalled' && !stalledN) || (healthFilter === 'nonext' && !noNextN)) healthFilter = null;
+  const active = healthFilter === 'stalled' ? activeBase.filter(stallInfo) : healthFilter === 'nonext' ? activeBase.filter(noNextStep) : activeBase;
   const todayList = visible.filter(p => isPlannedToday(p)).sort((a, b) => (a.planAt || 0) - (b.planAt || 0));
   const lost   = prospects.concat(archive).filter(p => p.status === 'Lost' && passes(p));
   const coldBase = visible.filter(p => p.status === 'New Lead');
@@ -5203,7 +5348,7 @@ function render() {
 
   // Paged lists: filters above always run over every lead; only drawing is
   // capped. The cap resets when the view, a filter, search or Near me changes.
-  const pageSig = [viewMode, pqOnly ? 'pq' : '', searchFilter, [...stateFilter].sort().join(','), bdmFilter, [...stageFilter].sort().join(','), [...typeFilter].sort().join(','), coldSort,
+  const pageSig = [viewMode, pqOnly ? 'pq' : '', healthFilter || '', searchFilter, [...stateFilter].sort().join(','), bdmFilter, [...stageFilter].sort().join(','), [...typeFilter].sort().join(','), coldSort,
     nearMode && myPos ? `${myPos.lat},${myPos.lng},${nearRadiusKm}` : ''].join('|');
   if (pageSig !== _pageSig) { _pageSig = pageSig; pageLimit = PAGE_SIZE; }
   let cardBudget = viewMode === 'today' && !(nearMode && myPos) ? Infinity : pageLimit, cardsTotal = 0;
@@ -5242,13 +5387,20 @@ function render() {
   const pqRow = viewMode === 'cold' && pqColdCount
     ? `<div class="pq-chip-row"><button class="type-chip ${pqOnly ? '' : 'active'}" onclick="setPqOnly(false)">All cold <span class="n">${coldBase.length}</span></button><button class="type-chip pq ${pqOnly ? 'active' : ''}" onclick="setPqOnly(true)">Previously quoted <span class="n">${pqColdCount}</span></button></div>`
     : '';
-  const html = pqRow + (nearHtml !== null ? nearHtml : viewMode === 'today'
+  const kdRow = viewMode === 'pipeline' && (stalledN || noNextN)
+    ? `<div class="pq-chip-row"><button class="type-chip kd ${healthFilter === 'stalled' ? 'active' : ''}" onclick="setHealthFilter('stalled')">Stalled <span class="n">${stalledN}</span></button><button class="type-chip kd ${healthFilter === 'nonext' ? 'active' : ''}" onclick="setHealthFilter('nonext')">No next step <span class="n">${noNextN}</span></button></div>`
+    : '';
+  const stalledSorted = healthFilter === 'stalled' ? active.slice().sort((a, b) => stallInfo(b).days - stallInfo(a).days) : null;
+  const noNextSorted = healthFilter === 'nonext' ? active.slice().sort((a, b) => (a.stageDate || '').localeCompare(b.stageDate || '')) : null;
+  const html = pqRow + kdRow + (nearHtml !== null ? nearHtml : viewMode === 'today'
     ? (todayList.length ? routeCardHtml(todayList) : '') + section(`Today's plan \u2014 ${escapeHtml(currentBDM)}`, 'today', todayList)
     : viewMode === 'cold'
     ? (cold.length ? `<div class="sel-row"><button class="link-btn" onclick="toggleColdSelect()">${coldSelect ? 'Cancel select' : 'Select several \u2192 Pipeline'}</button></div>` : '') + section(pqOnly ? `Previously quoted \u2014 not yet followed up, ${COLD_SORT_LABELS[coldSort]}` : `Cold \u2014 not yet contacted, ${COLD_SORT_LABELS[coldSort]}`,'cold',cold)
+    : stalledSorted ? section('Stalled \u2014 longest since last touch first', 'overdue', stalledSorted)
+    : noNextSorted ? section('No next step \u2014 longest in stage first', 'nodate', noNextSorted)
     : section('Overdue','overdue',overdue) + section('Due today','today',today) +
       section('Upcoming','upcoming',upcoming) + section('No follow-up set','nodate',nodate));
-  const filterActive = stateFilter.size > 0 || bdmFilter !== 'ALL' || stageFilter.size > 0 || !!searchFilter || typeFilter.size > 0 || pqOnly;
+  const filterActive = stateFilter.size > 0 || bdmFilter !== 'ALL' || stageFilter.size > 0 || !!searchFilter || typeFilter.size > 0 || pqOnly || !!healthFilter;
   const emptyMsg = filterActive
     ? `No prospects match ${searchFilter ? `"${searchFilter}"` : 'that filter'} — try clearing the search or switching filters.`
     : (viewMode === 'today'
@@ -5300,4 +5452,5 @@ if (tokenLive()) loadTracker();
 </script>
 </body>
 </html>
+
 
