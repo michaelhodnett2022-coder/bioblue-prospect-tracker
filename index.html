@@ -1127,7 +1127,8 @@ function ensureOfficePhoneCol(rows, headers) {
 }
 async function mintClientId(p) {
   const rootId = await getDriveRootId();
-  const prospectsId = await getOrCreateFolder(rootId, PROSPECTS_FOLDER);
+  // v2.6: Prospects / Clients / Lost live at the top of My Drive, beside BioBlue Audits.
+  const prospectsId = await getOrCreateFolder('root', PROSPECTS_FOLDER);
   const folderName = (p.company || 'Unnamed').slice(0, 50);
   const clientFolderId = await getOrCreateFolder(prospectsId, folderName);
 
@@ -1398,8 +1399,7 @@ function saveContactVCard(id, slot, nameFallback) {
 // genuine move, not a delete-and-recreate, so the Drive Folder ID already
 // stored in Client Records, and any direct link to it, keeps working.
 async function moveFolderToClients(folderId) {
-  const rootId = await getDriveRootId();
-  const clientsId = await getOrCreateFolder(rootId, CLIENTS_FOLDER);
+  const clientsId = await getOrCreateFolder('root', CLIENTS_FOLDER);   // v2.6: My Drive top level
   const meta = await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}?fields=parents`, { headers: { Authorization: `Bearer ${gdriveToken}` } });
   const metaData = await meta.json();
   const currentParents = (metaData.parents || []).join(',');
@@ -1413,8 +1413,7 @@ async function moveFolderToClients(folderId) {
 // converted ones. Same stable-ID guarantee: this is a parent change, not a
 // delete-and-recreate, so the stored Drive Folder ID stays valid.
 async function moveFolderToLost(folderId) {
-  const rootId = await getDriveRootId();
-  const lostId = await getOrCreateFolder(rootId, LOST_FOLDER);
+  const lostId = await getOrCreateFolder('root', LOST_FOLDER);   // v2.6: My Drive top level
   const meta = await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}?fields=parents`, { headers: { Authorization: `Bearer ${gdriveToken}` } });
   const metaData = await meta.json();
   const currentParents = (metaData.parents || []).join(',');
@@ -5301,3 +5300,4 @@ if (tokenLive()) loadTracker();
 </script>
 </body>
 </html>
+
