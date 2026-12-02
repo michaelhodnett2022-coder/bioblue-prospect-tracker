@@ -241,6 +241,7 @@ body {
 /* v2.7: Keep deals moving — stalled / quote age */
 .p-card.stall-amber { box-shadow:0 0 0 1.5px #fbbf24; }
 .p-card.stall-red { box-shadow:0 0 0 1.5px #f87171; }
+.p-card.stall-ok { box-shadow:0 0 0 1.5px #22c55e; }   /* v2.8: on track */
 .kd-badges { display:flex;gap:6px;flex-wrap:wrap;margin-top:5px; }
 .kd-badge { font-size:10px;font-weight:800;padding:2px 7px;border-radius:8px;background:rgba(255,255,255,0.12);color:rgba(255,255,255,0.75);white-space:nowrap; }
 .kd-badge.amber { background:rgba(251,191,36,0.16);color:#fbbf24; }
@@ -1846,6 +1847,16 @@ function quoteAgeInfo(p) {
   return { days, level: days > QUOTE_VALID_DAYS ? 'red' : days >= QUOTE_AMBER_DAYS ? 'amber' : '' };
 }
 function hasNextStep(p) { return !!p.nextFollowUp && p.nextFollowUp >= todayStr(); }
+// v2.8: on track = stall-tracked stage, not stalled, follow-up today or later, quote not expired.
+function onTrack(p) {
+  if (!STALL_DAYS[p.status] || stallInfo(p) || !hasNextStep(p)) return false;
+  const q = quoteAgeInfo(p);
+  return !(q && q.level === 'red');
+}
+function rimClass(p) {
+  const st = stallInfo(p);
+  return st ? 'stall-' + st.level : onTrack(p) ? 'stall-ok' : '';
+}
 function noNextStep(p) { return PIPELINE_STATUSES.includes(p.status) && p.status !== 'Won' && !p.nextFollowUp; }
 function fmtDay(d) { return new Date(d + 'T00:00:00').toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' }); }
 // Soft prompt on entering a Pipeline stage (not Won) with no follow-up today or later.
@@ -4147,6 +4158,12 @@ function updateFollowUp(id, dateVal) {
   const p = findProspect(id);
   if (!p) return;
   p.nextFollowUp = dateVal || null;
+  // v2.8: refresh the rim without a full render (keeps the card open)
+  const rc = rimClass(p);
+  document.querySelectorAll(`.p-card[data-id="${id}"]`).forEach(el => {
+    el.classList.remove('stall-amber', 'stall-red', 'stall-ok');
+    if (rc) el.classList.add(rc);
+  });
   saveTracker();
 }
 
@@ -4634,7 +4651,7 @@ function cardHtml(p) {
     ? `<div class="quote-expired">Quote expired \u2014 quoted ${fmtDate(quoteClock(p))}, ${qAge.days} days ago (valid ${QUOTE_VALID_DAYS}). Re-quote or mark lost?<div class="qe-btns"><button class="qa-btn" onclick="requote('${p.id}')">Re-quote</button><button class="qa-btn lost" onclick="openLostModal('${p.id}')">Mark lost</button></div></div>`
     : '';
   return `
-  <div class="p-card${stall ? ' stall-' + stall.level : ''}" style="--accent:${accent};${bt ? `--bar:${bt.color};` : ''}" data-id="${p.id}">
+  <div class="p-card${rimClass(p) ? ' ' + rimClass(p) : ''}" style="--accent:${accent};${bt ? `--bar:${bt.color};` : ''}" data-id="${p.id}">
     <div class="p-card-top" onclick="toggleCard('${p.id}')">
       <div>
         ${bt ? `<div class="p-type" style="color:${bt.color};"><span class="type-dot" style="background:${bt.color};"></span>${escapeHtml(bt.name)}</div>` : ''}
