@@ -1113,6 +1113,7 @@ async function getOrCreateAdminSheetId(rootFolderId) {
     `https://www.googleapis.com/drive/v3/files?q=name='${CLIENT_RECORDS_NAME}' and '${adminFolderId}' in parents and trashed=false&fields=files(id)`,
     { headers: { Authorization: `Bearer ${gdriveToken}` } }
   );
+  if (!sr.ok) throw new Error('Client Records lookup failed (' + sr.status + ')');   // v2.10: a Drive error is not "missing"
   const sd = await sr.json();
   if (sd.files && sd.files.length) { _adminSheetIdCache = sd.files[0].id; return _adminSheetIdCache; }
 
@@ -1140,6 +1141,7 @@ async function getDriveRootId() {
     `https://www.googleapis.com/drive/v3/files?q=name='${GDRIVE_FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false&fields=files(id)`,
     { headers: { Authorization: `Bearer ${gdriveToken}` } }
   );
+  if (!rf.ok) throw new Error('Drive lookup failed (' + rf.status + ')');   // v2.10: a Drive error is not "missing"
   const rd = await rf.json();
   if (rd.files && rd.files.length) return rd.files[0].id;
   const cr = await fetch('https://www.googleapis.com/drive/v3/files', {
@@ -1160,12 +1162,17 @@ function ensureOfficePhoneCol(rows, headers) {
   if (rows.length && !headers.includes('Business Contact Office Phone')) { headers.push('Business Contact Office Phone'); rows[0] = headers; }
   if (rows.length && !headers.includes('Website')) { headers.push('Website'); rows[0] = headers; }
 }
+// v2.10: every save of Client Records carries all its other tabs across (Notes
+// Log, Quotes Log...). Only Notes Log used to be kept, which wiped the Quotes Log.
+function keepOtherTabs(wb, newWb) {
+  wb.SheetNames.forEach(n => { if (!newWb.SheetNames.includes(n)) XLSX.utils.book_append_sheet(newWb, wb.Sheets[n], n); });
+}
 async function mintClientId(p) {
   const rootId = await getDriveRootId();
   // v2.6: Prospects / Clients / Lost live at the top of My Drive, beside BioBlue Audits.
   const prospectsId = await getOrCreateFolder('root', PROSPECTS_FOLDER);
   const folderName = (p.company || 'Unnamed').slice(0, 50);
-  const clientFolderId = await getOrCreateFolder(prospectsId, folderName);
+  let clientFolderId = await getOrCreateFolder(prospectsId, folderName);
 
   const sheetId = await getOrCreateAdminSheetId(rootId);
   const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${sheetId}?alt=media`, { headers: { Authorization: `Bearer ${gdriveToken}` } });
@@ -1181,6 +1188,9 @@ async function mintClientId(p) {
   const existingIds = rows.slice(1).map(r => r[idCol]).filter(Boolean);
   const maxId = existingIds.reduce((m, id) => { const n = parseInt((id + '').replace('BB-', '')); return isNaN(n) ? m : (n > m ? n : m); }, 0);
   const newId = `BB-${String(maxId + 1).padStart(4, '0')}`;
+  // v2.10: another site of the same company already uses that folder — this one gets its own.
+  const folderCol = headers.indexOf('Drive Folder ID');
+  if (rows.slice(1).some(r => r[folderCol] === clientFolderId)) clientFolderId = await getOrCreateFolder(prospectsId, `${folderName} ${newId}`);
 
   const targetRow = new Array(headers.length).fill('');
   const set = (col, val) => { const i = headers.indexOf(col); if (i > -1) targetRow[i] = val; };
@@ -1220,7 +1230,7 @@ async function mintClientId(p) {
   const newWs = XLSX.utils.aoa_to_sheet(rows);
   const newWb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(newWb, newWs, 'Client Records');
-  if (wb.Sheets['Notes Log']) XLSX.utils.book_append_sheet(newWb, wb.Sheets['Notes Log'], 'Notes Log');
+  keepOtherTabs(wb, newWb);
   const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array', compression: true });
   const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   const up = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${sheetId}?uploadType=media`, {
@@ -1321,7 +1331,7 @@ async function pushProspectsToClientRecords(list) {
   const newWs = XLSX.utils.aoa_to_sheet(rows);
   const newWb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(newWb, newWs, 'Client Records');
-  if (wb.Sheets['Notes Log']) XLSX.utils.book_append_sheet(newWb, wb.Sheets['Notes Log'], 'Notes Log');
+  keepOtherTabs(wb, newWb);
   const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array', compression: true });
   const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   const up = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${sheetId}?uploadType=media`, {
@@ -1443,11 +1453,68 @@ async function moveFolderToClients(folderId) {
   const metaData = await meta.json();
   const parents = metaData.parents || [];
   if (parents.includes(clientsId)) return;   // v2.9: already there (retry)
+  if (parents.includes(await getDriveRootId())) return;   // v2.10: onboarding already complete, or an existing client
   const mv = await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}?addParents=${clientsId}&removeParents=${parents.join(',')}&fields=parents`, {
     method: 'PATCH', headers: { Authorization: `Bearer ${gdriveToken}` }
   });
   if (!mv.ok) throw new Error('Drive refused the move (' + mv.status + ')');
   if (!((await mv.json()).parents || []).includes(clientsId)) throw new Error('Drive did not confirm the move');
+}
+
+// v2.10: Clients = still onboarding, BioBlue Audits = complete. Once a folder in
+// Clients holds the submitted Client, Admin and Audit (bulk or packaged) PDFs it
+// moves across and gets its full name. The Hub does this when a BDM returns from a
+// form; this catches any it missed. Same rule in both. Drafts end .DRAFT.pdf.
+function onboardingComplete(names) {
+  const has = end => names.some(n => n.toLowerCase().endsWith(end));
+  return has('.client.pdf') && has('.admin.pdf') && (has('.audit.pdf') || has('.packaged.pdf'));
+}
+function fullFolderName(current, site, entity, suburb, state) {
+  const full = /\([^()]+, [A-Z]{2,3}\)\s*$/;
+  if (full.test(site)) return site;
+  if (full.test(current)) return current;
+  const base = site || entity || current;
+  return suburb && state ? `${base} (${suburb}, ${state})` : current;
+}
+let _sweeping = false;
+async function fileCompletedClients() {
+  if (_sweeping || !tokenLive()) return;
+  _sweeping = true;
+  const api = 'https://www.googleapis.com/drive/v3/files', opt = { headers: { Authorization: `Bearer ${gdriveToken}` } };
+  const list = async (q, fields) => {
+    const out = []; let page = '';
+    do {
+      const r = await fetch(`${api}?q=${encodeURIComponent(q)}&fields=nextPageToken,files(${fields})&pageSize=1000${page ? '&pageToken=' + page : ''}`, opt);
+      if (!r.ok) throw new Error('Drive ' + r.status);
+      const d = await r.json();
+      out.push(...(d.files || [])); page = d.nextPageToken || '';
+    } while (page);
+    return out;
+  };
+  try {
+    const isFolder = "mimeType='application/vnd.google-apps.folder' and trashed=false";
+    const home = (await list(`name='${CLIENTS_FOLDER}' and 'root' in parents and ${isFolder}`, 'id'))[0];
+    if (!home) return;
+    const folders = await list(`'${home.id}' in parents and ${isFolder}`, 'id,name'), done = [];
+    for (let i = 0; i < folders.length; i += 20) {
+      const some = folders.slice(i, i + 20);
+      const pdfs = await list(`(${some.map(f => `'${f.id}' in parents`).join(' or ')}) and name contains '.pdf' and trashed=false`, 'name,parents');
+      done.push(...some.filter(f => onboardingComplete(pdfs.filter(x => (x.parents || []).includes(f.id)).map(x => x.name))));
+    }
+    if (!done.length) return;
+    const auditsId = await getDriveRootId();
+    await loadClientNames();
+    for (const f of done) {
+      const r = (clientNamesCache.recs || []).find(x => x.f === f.id);
+      if (!r) continue;   // no client record for this folder: leave it alone
+      const mv = await fetch(`${api}/${f.id}?addParents=${auditsId}&removeParents=${home.id}&fields=id`, {
+        method: 'PATCH', headers: { Authorization: `Bearer ${gdriveToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: fullFolderName(f.name, r.s, r.n, r.sub, r.st) })
+      });
+      if (mv.ok) showToast(`✅ ${r.n}: onboarding complete — folder moved to BioBlue Audits`);
+    }
+  } catch (e) { console.warn('Completed-client check skipped:', e.message); }   // runs again on the next load
+  finally { _sweeping = false; }
 }
 
 // Same as moveFolderToClients, just to the Lost folder instead —
@@ -1907,7 +1974,7 @@ async function fetchAndMergeProspects() {
   // v2.9: clients come in behind the leads so the first screen isn't held up.
   // Then anything in the wrong file (or not yet on Drive) is saved.
   withSyncLock(() => pullAndMerge(['main', 'clients']))
-    .then(() => { clientsLoaded = true; renderWhenIdle(); if (hasUnsavedLeads()) saveTracker(); })
+    .then(() => { clientsLoaded = true; renderWhenIdle(); if (hasUnsavedLeads()) saveTracker(); checkClientForms(); fileCompletedClients(); })
     .catch(() => showToast('⚠️ Clients could not be loaded — tap ⟳ to retry'));
 }
 
@@ -3052,7 +3119,7 @@ async function readClientNames() {
         .map(h => phoneKey(r[h])).filter(Boolean);
       const emails = ['Business Contact Email', 'KDM Email', 'Logistics Email', 'Admin Contact Email', 'Other Contact Email'].map(h => emailKey(r[h])).filter(Boolean);
       recs.push({ id: String(r['Client ID'] || ''), n: nm, s: site, sub: String(r['Suburb'] || ''), st: String(r['State'] || ''),
-        a: addrKey(r['Street Address'], r['Suburb']), ph: [...new Set(phones)], em: [...new Set(emails)], cust: !!String(r['Customer \u2713'] || '').trim(), f: String(r['Drive Folder ID'] || '').trim() });
+        a: addrKey(r['Street Address'], r['Suburb']), ph: [...new Set(phones)], em: [...new Set(emails)], cust: !!String(r['Customer \u2713'] || '').trim(), pd: parseInt(r['Prospect Doc #']) || 0, f: String(r['Drive Folder ID'] || '').trim() });
     });
     // Client folders in the BioBlue Audits Drive folder ("Company – Site (Suburb, STATE)").
     const folders = [];
@@ -4286,6 +4353,7 @@ async function doSyncActivityToNotesLog(p, activityText) {
   const newWb = XLSX.utils.book_new();
   if (wb.Sheets['Client Records']) XLSX.utils.book_append_sheet(newWb, wb.Sheets['Client Records'], 'Client Records');
   XLSX.utils.book_append_sheet(newWb, newNotesWs, 'Notes Log');
+  keepOtherTabs(wb, newWb);
   const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array', compression: true });
   const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   const up = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${sheetId}?uploadType=media`, {
@@ -4363,14 +4431,12 @@ function changeStatus(id, newStatus) {
   saveTracker();
   render();
   // Won moves the card to the Clients tab and its Drive folder from Prospects/
-  // to Clients/. v2.9: the client form is only offered once the move has
-  // finished, because leaving the page used to cut it off.
+  // to Clients/. v2.10: the client form (onboarding step 1) then opens by itself —
+  // see finishWon. No Client ID yet: link or create the record first.
   if (newStatus === 'Won' && !wasWon) {
-    if (!p.clientId) { showToast(`${p.company} is now in Clients \u2014 open it there to link its client record`); return; }
+    if (!p.clientId) { showToast(`${p.company} is now in Clients \u2014 link or create its client record`); openLinkModal(id); return; }
     if (p.linkedClient) { showToast(`${p.company} is now in Clients`); return; }
-    finishWon(p).then(ok => {
-      if (ok && p.status === 'Won' && confirm(`${p.company} marked Won and moved to Clients.\n\nContinue to the client form to complete the remaining details now?`)) promoteToClient(p.id);
-    });
+    finishWon(p);
   }
 }
 
@@ -4397,9 +4463,38 @@ async function finishWon(p) {
   } finally {
     _folderMoves.delete(p.id);
   }
-  saveTracker(); renderWhenIdle();
+  const saving = saveTracker();
+  renderWhenIdle();
+  // v2.10: straight on to the client form, but only once the card is safely on
+  // Drive, and never over something else being typed (the card stays flagged).
+  if (ok && await saving && formDue(findProspect(p.id))) {
+    const busy = document.querySelector('.modal-overlay.open, .sheet-overlay.open') || [...document.querySelectorAll('.add-note-row input')].some(i => i.value.trim());
+    if (busy) { showToast(`${p.company}: client form still to complete — see Clients`); return ok; }
+    showToast('Opening the client form — step 1 of onboarding');
+    if (document.activeElement) document.activeElement.blur();   // saves a field still being typed in
+    promoteToClient(p.id);
+  }
   return ok;
 }
+// v2.10: onboarding step 1 = the client form actually submitted. Only that form
+// fills "Prospect Doc #" (Prospect ✓ is also set by Generate quote, so it proves
+// nothing). `formDone` holds the Client ID it was confirmed for. Cards linked to
+// an existing client are not flagged.
+function formDue(p) { return !!p && isClientCard(p) && !!p.clientId && !p.linkedClient && p.formDone !== p.clientId; }
+let _formCheckAt = 0;
+async function checkClientForms() {
+  if (!tokenLive() || !prospects.some(formDue)) return;
+  _formCheckAt = Date.now();
+  try { await loadClientNames(); } catch (e) { return; }   // flag stays until it can be checked
+  const done = new Set((clientNamesCache.recs || []).filter(r => r.pd > 0).map(r => r.id));
+  const now = prospects.filter(p => formDue(p) && done.has(p.clientId));
+  if (!now.length) return;
+  now.forEach(p => { p.formDone = p.clientId; });
+  saveTracker(); renderWhenIdle();
+}
+// Back from the client form: another tab, or the Back button.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - _formCheckAt > 60000) checkClientForms(); });
+window.addEventListener('pageshow', e => { if (e.persisted) checkClientForms(); });
 function retryFolderMove(id) { const p = findProspect(id); if (p) finishWon(p); }
 
 async function moveClientFolderOnWon(p) {
@@ -4419,14 +4514,19 @@ async function moveClientFolderOnWon(p) {
   const rowIdx = rows.findIndex((r, i) => i > 0 && (r[idCol] || '') === p.clientId);
   if (rowIdx === -1) throw new Error(p.clientId + ' is not in Client Records');
   const folderId = rows[rowIdx][folderCol];
+  if (parseInt(rows[rowIdx][headers.indexOf('Prospect Doc #')]) > 0) p.formDone = p.clientId;   // v2.10: form already submitted
   const noFolder = () => { if (!folderId) throw new Error(p.clientId + ' has no Drive folder in Client Records'); };
   if (folderId) { await moveFolderToClients(folderId); p.folderId = folderId; }
-  if (custCol === -1 || rows[rowIdx][custCol] === '✓') { noFolder(); return; }
-  rows[rowIdx][custCol] = '✓';
+  // v2.10: the form opens as the record's BDM, so a lead reassigned since its quote is brought up to date here.
+  const bdmCol = headers.indexOf('BDM Email'), bdmEmail = BDM_EMAILS[p.bdm];
+  const newBdm = bdmCol > -1 && !!bdmEmail && rows[rowIdx][bdmCol] !== bdmEmail;
+  if (newBdm) rows[rowIdx][bdmCol] = bdmEmail;
+  if (!newBdm && (custCol === -1 || rows[rowIdx][custCol] === '✓')) { noFolder(); return; }
+  if (custCol > -1) rows[rowIdx][custCol] = '✓';
   const newWs = XLSX.utils.aoa_to_sheet(rows);
   const newWb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(newWb, newWs, 'Client Records');
-  if (wb.Sheets['Notes Log']) XLSX.utils.book_append_sheet(newWb, wb.Sheets['Notes Log'], 'Notes Log');
+  keepOtherTabs(wb, newWb);
   const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array', compression: true });
   const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   const up = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${sheetId}?uploadType=media`, {
@@ -4448,7 +4548,10 @@ function clientActionsHtml(p) {
     : _folderMoves.has(p.id) ? '<div class="client-warn">Moving the Drive folder to Clients…</div>'
     : p.folderMove ? `<div class="client-warn">The Drive folder hasn't been moved to Clients yet.<div class="qe-btns"><button class="qa-btn" onclick="retryFolderMove('${p.id}')">Retry</button></div></div>`
     : '';
-  return warn + (p.clientId
+  const step1 = formDue(p) && !_folderMoves.has(p.id)
+    ? `<div class="quote-expired">Step 1: client form not completed.<div class="qe-btns"><button class="qa-btn" onclick="promoteToClient('${p.id}')">Complete client form</button></div></div>`
+    : '';
+  return step1 + warn + (p.clientId
     ? `<div class="client-actions"><button class="qa-btn" onclick="generateQuote('${p.id}')">New quote</button><button class="qa-btn" onclick="promoteToClient('${p.id}')">Client details</button><button class="qa-btn" onclick="openClientFolder('${p.id}')">Drive folder</button></div>
       <div class="client-note">${escapeHtml(p.clientId)}${p.linkedClient || p.folderMove === 'failed' ? ` · <button class="link-btn" onclick="openLinkModal('${p.id}')">Change link</button>` : ''}<br>Update contacts and address in Client details. Edits on this card don't reach Client Records.</div>`
     : '');
@@ -4568,7 +4671,7 @@ async function moveClientFolderOnLost(p) {
     const newWs = XLSX.utils.aoa_to_sheet(rows);
     const newWb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(newWb, newWs, 'Client Records');
-    if (wb.Sheets['Notes Log']) XLSX.utils.book_append_sheet(newWb, wb.Sheets['Notes Log'], 'Notes Log');
+    keepOtherTabs(wb, newWb);
     const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array', compression: true });
     const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     await fetch(`https://www.googleapis.com/upload/drive/v3/files/${sheetId}?uploadType=media`, {
@@ -4668,8 +4771,8 @@ function promoteToClient(id) {
     if (p.status !== 'Won') {
       alert(
         `${p.company} needs to be marked Won before completing client details.\n\n` +
-        `Use the Status dropdown on this card to set it to Won \u2014 you'll be ` +
-        `offered a direct link straight through to the client form right after.`
+        `Use the Status dropdown on this card to set it to Won \u2014 the ` +
+        `client form opens by itself right after.`
       );
       return;
     }
@@ -5073,8 +5176,9 @@ function cardHtml(p) {
   const bt = typeInfo(p.businessType);
   const planned = isPlannedToday(p);
   const stall = stallInfo(p), qAge = quoteAgeInfo(p);   // v2.7
-  const kdHtml = stall || qAge
-    ? `<div class="kd-badges">${stall ? `<span class="kd-badge ${stall.level}">Stalled ${stall.days} d</span>` : ''}${qAge ? `<span class="kd-badge ${qAge.level}">${qAge.level === 'red' ? 'Quote expired' : `Quoted ${qAge.days} d`}</span>` : ''}</div>`
+  const step1Due = formDue(p), unlinked = isClientCard(p) && !p.clientId;   // v2.10
+  const kdHtml = stall || qAge || step1Due || unlinked
+    ? `<div class="kd-badges">${step1Due ? '<span class="kd-badge red">Step 1 not done</span>' : unlinked ? '<span class="kd-badge amber">Not linked</span>' : ''}${stall ? `<span class="kd-badge ${stall.level}">Stalled ${stall.days} d</span>` : ''}${qAge ? `<span class="kd-badge ${qAge.level}">${qAge.level === 'red' ? 'Quote expired' : `Quoted ${qAge.days} d`}</span>` : ''}</div>`
     : '';
   const expiredHtml = qAge && qAge.level === 'red'
     ? `<div class="quote-expired">Quote expired \u2014 quoted ${fmtDate(quoteClock(p))}, ${qAge.days} days ago (valid ${QUOTE_VALID_DAYS}). Re-quote or mark lost?<div class="qe-btns"><button class="qa-btn" onclick="requote('${p.id}')">Re-quote</button><button class="qa-btn lost" onclick="openLostModal('${p.id}')">Mark lost</button></div></div>`
@@ -5778,8 +5882,8 @@ function render() {
   const pipeCount = forCounts.filter(p => PIPELINE_STATUSES.includes(p.status) && p.status !== 'Won').length;
   const oldest = coldAll.reduce((m, p) => p.createdDate ? Math.max(m, daysBetween(p.createdDate, todayStr())) : m, 0);
   document.getElementById('pipelineTabInfo').textContent = `${pipeCount} in motion`;
-  const clientCount = forCounts.filter(isClientCard).length;
-  document.getElementById('clientsTabInfo').textContent = clientCount ? `${clientCount} won` : trackerFileId && !clientsLoaded ? '\u2026' : 'none yet';
+  const clientCount = forCounts.filter(isClientCard).length, formDueCount = forCounts.filter(formDue).length;
+  document.getElementById('clientsTabInfo').textContent = clientCount ? (formDueCount ? `${clientCount} · ${formDueCount} form due` : `${clientCount} won`) : trackerFileId && !clientsLoaded ? '\u2026' : 'none yet';
   document.getElementById('coldTabInfo').textContent = coldAll.length ? `${coldAll.length} · ${oldest} d` : 'none';
 
   // With a stage selected, sort every bucket newest-added-first instead of
@@ -5848,7 +5952,7 @@ function render() {
     : viewMode === 'cold'
     ? (cold.length ? `<div class="sel-row"><button class="link-btn" onclick="toggleColdSelect()">${coldSelect ? 'Cancel select' : 'Select several \u2192 Pipeline'}</button></div>` : '') + section(pqOnly ? `Previously quoted \u2014 not yet followed up, ${COLD_SORT_LABELS[coldSort]}` : `Cold \u2014 not yet contacted, ${COLD_SORT_LABELS[coldSort]}`,'cold',cold)
     : viewMode === 'clients'
-    ? section('Follow-up due', 'overdue', clients.filter(clientDue).sort(byFollowUpAsc)) + section('Clients', 'upcoming', clients.filter(p => !clientDue(p)))
+    ? section('Step 1 \u2014 client form not completed', 'overdue', clients.filter(formDue)) + section('Follow-up due', 'overdue', clients.filter(p => !formDue(p) && clientDue(p)).sort(byFollowUpAsc)) + section('Clients', 'upcoming', clients.filter(p => !formDue(p) && !clientDue(p)))
     : stalledSorted ? section('Stalled \u2014 longest since last touch first', 'overdue', stalledSorted)
     : noNextSorted ? section('No next step \u2014 longest in stage first', 'nodate', noNextSorted)
     : section('Overdue','overdue',overdue) + section('Due today','today',today) +
