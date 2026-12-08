@@ -248,7 +248,13 @@ body {
 .kd-badge.red { background:rgba(248,113,113,0.18);color:#f87171; }
 .type-chip.kd.active { border-color:#fbbf24;color:#fbbf24;background:rgba(251,191,36,0.12); }
 .quote-expired { font-size:12px;font-weight:600;color:#fecaca;background:rgba(248,113,113,0.12);border:1px solid rgba(248,113,113,0.45);border-radius:10px;padding:9px 10px;margin:0 0 10px; }
-.quote-expired .qe-btns { display:flex;gap:8px;margin-top:8px; }
+.client-warn { font-size:12px;font-weight:600;color:#fde68a;background:rgba(251,191,36,0.12);border:1px solid rgba(251,191,36,0.45);border-radius:10px;padding:9px 10px;margin:0 0 10px; }
+.client-actions { display:flex;gap:8px;margin:0 0 6px; }
+.client-actions .qa-btn { flex:1;padding-left:4px;padding-right:4px; }
+.client-note { font-size:11px;opacity:0.75;line-height:1.5;margin:0 0 10px; }
+.link-list { max-height:45vh;overflow-y:auto;margin:10px 0; }
+.link-rec { display:block;width:100%;text-align:left;padding:10px;margin-bottom:6px;border-radius:10px;border:1px solid rgba(255,255,255,0.15);background:rgba(255,255,255,0.06);color:white;font-family:inherit;font-size:12.5px;cursor:pointer; }
+.client-warn .qe-btns, .quote-expired .qe-btns { display:flex;gap:8px;margin-top:8px; }
 .type-chip.pq.active { border-color:#FBBF24;color:#FBBF24;background:rgba(251,191,36,0.12); }
 .pq-warn { font-size:11.5px;font-weight:700;color:#FBBF24;background:rgba(251,191,36,0.1);border:1px solid rgba(251,191,36,0.35);border-radius:8px;padding:7px 9px;margin-bottom:8px; }
 .pq-note { font-size:12px;opacity:0.8;margin-bottom:4px; }
@@ -542,6 +548,7 @@ body.sheet-open { overflow:hidden; }
 
 <div class="view-tabs">
   <button class="view-tab active" id="viewTabPipeline" onclick="setViewMode('pipeline')">Pipeline<small id="pipelineTabInfo">&nbsp;</small></button>
+  <button class="view-tab" id="viewTabClients" onclick="setViewMode('clients')">Clients<small id="clientsTabInfo">&nbsp;</small></button>
   <button class="view-tab" id="viewTabCold" onclick="setViewMode('cold')">Cold<small id="coldTabInfo">&nbsp;</small></button>
   <button class="view-tab" id="viewTabToday" onclick="setViewMode('today')">Today<small id="todayTabInfo">&nbsp;</small></button>
 </div>
@@ -781,6 +788,16 @@ body.sheet-open { overflow:hidden; }
   </div>
 </div>
 
+<div class="modal-overlay" id="linkModal">
+  <div class="modal-box" style="max-width:440px;">
+    <h3 id="linkTitle">Link client</h3>
+    <input type="text" id="linkSearch" placeholder="Search company, site, suburb or BB number" autocomplete="off" oninput="renderLinkList()" style="width:100%;padding:10px 12px;border-radius:10px;border:1.5px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.1);color:white;font-family:inherit;font-size:16px;">
+    <div class="link-list" id="linkList"></div>
+    <div style="display:flex;justify-content:space-between;margin-bottom:12px;"><button class="link-btn" onclick="refreshLinkList()">Refresh list</button><button class="link-btn" id="linkNew" onclick="createClientRecord()">Not listed &mdash; create new record</button></div>
+    <div class="modal-btn-row"><button class="btn btn-ghost" onclick="closeLinkModal()">Cancel</button></div>
+  </div>
+</div>
+
 <div class="modal-overlay" id="lostModal">
   <div class="modal-box">
     <h3>Mark as Lost</h3>
@@ -834,6 +851,7 @@ const GDRIVE_FOLDER_NAME = 'BioBlue Audits';
 const TRACKER_SUBFOLDER  = 'Prospect Tracker Data';
 const TRACKER_FILE_NAME  = 'BB_Prospect_Tracker.json';
 const ARCHIVE_FILE_NAME  = 'BB_Prospect_Tracker_Archive.json';
+const CLIENTS_FILE_NAME  = 'BB_Prospect_Tracker_Clients.json';   // v2.9: Won cards
 const SETTINGS_FILE_NAME = 'BB_Prospect_Tracker_Settings.json';
 const PROSPECT_FORM_URL  = 'https://michaelhodnett2022-coder.github.io/bioblue-prospect';
 const QUOTE_BUILDER_URL  = 'https://michaelhodnett2022-coder.github.io/bioblue-quote';
@@ -903,7 +921,8 @@ let prospects = [];
 // when needed (Archived view, imports, Research). saveTracker() moves leads
 // between the two files as their status changes.
 let archive = [];
-let archiveFileId = null, archiveLoaded = false, _archivePromise = null, lastArchiveJson = '[]';
+let archiveLoaded = false, _archivePromise = null;
+let clientsLoaded = false;   // v2.9: Won cards read from their own file
 let trackerFolderId = null;
 // Paged lists: cards drawn per view, reset to PAGE_SIZE when the view or a filter changes.
 const PAGE_SIZE = 50;
@@ -927,8 +946,6 @@ let currentBDM = (() => { try { return localStorage.getItem('bb_tracker_bdm') ||
 if (!BDM_LIST.includes(currentBDM)) currentBDM = 'Michael Hodnett';
 // Open on the user's own leads; "All BDMs" is one tap away in the filter.
 bdmFilter = currentBDM;
-let saveInFlight = false;
-let saveQueued = false;
 
 function showToast(msg) {
   const t = document.getElementById('toast');
@@ -999,8 +1016,14 @@ function setSaveStatus(state, text) {
   updateConnDot();
 }
 
+let _tokenPromise = null;
 async function ensureToken() {
   if (tokenLive()) return;
+  // v2.9: one sign-in at a time, and never wait on it forever.
+  if (!_tokenPromise) _tokenPromise = Promise.race([requestToken(), new Promise((_, no) => setTimeout(() => no(new Error('Google sign-in timed out')), 45000))]).finally(() => { _tokenPromise = null; });
+  return _tokenPromise;
+}
+async function requestToken() {
   await new Promise((resolve, reject) => {
     const client = google.accounts.oauth2.initTokenClient({
       client_id: GDRIVE_CLIENT_ID,
@@ -1100,7 +1123,7 @@ async function getOrCreateAdminSheetId(rootFolderId) {
   XLSX.utils.book_append_sheet(wb, ws, 'Client Records');
   const nws = XLSX.utils.aoa_to_sheet([['Client ID','Billing Entity','Site Name','Timestamp','Form','BDM','Notes']]);
   XLSX.utils.book_append_sheet(wb, nws, 'Notes Log');
-  const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+  const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array', compression: true });
   const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   const form = new FormData();
   form.append('metadata', new Blob([JSON.stringify({ name: CLIENT_RECORDS_NAME, parents: [adminFolderId] })], { type: 'application/json' }));
@@ -1146,6 +1169,7 @@ async function mintClientId(p) {
 
   const sheetId = await getOrCreateAdminSheetId(rootId);
   const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${sheetId}?alt=media`, { headers: { Authorization: `Bearer ${gdriveToken}` } });
+  if (!dl.ok) throw new Error('Client Records could not be opened (' + dl.status + ')');
   const ab = await dl.arrayBuffer();
   const wb = XLSX.read(new Uint8Array(ab), { type: 'array' });
   const ws = wb.Sheets['Client Records'];
@@ -1197,11 +1221,12 @@ async function mintClientId(p) {
   const newWb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(newWb, newWs, 'Client Records');
   if (wb.Sheets['Notes Log']) XLSX.utils.book_append_sheet(newWb, wb.Sheets['Notes Log'], 'Notes Log');
-  const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array' });
+  const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array', compression: true });
   const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-  await fetch(`https://www.googleapis.com/upload/drive/v3/files/${sheetId}?uploadType=media`, {
+  const up = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${sheetId}?uploadType=media`, {
     method: 'PATCH', headers: { Authorization: `Bearer ${gdriveToken}`, 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }, body: blob
   });
+  if (!up.ok) throw new Error('Client Records could not be updated (' + up.status + ')');
 
   return newId;
 }
@@ -1297,7 +1322,7 @@ async function pushProspectsToClientRecords(list) {
   const newWb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(newWb, newWs, 'Client Records');
   if (wb.Sheets['Notes Log']) XLSX.utils.book_append_sheet(newWb, wb.Sheets['Notes Log'], 'Notes Log');
-  const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array' });
+  const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array', compression: true });
   const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   const up = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${sheetId}?uploadType=media`, {
     method: 'PATCH', headers: { Authorization: `Bearer ${gdriveToken}`, 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }, body: blob
@@ -1312,6 +1337,7 @@ async function pushProspectsToClientRecords(list) {
 let clientSyncInFlight = false;
 let clientSyncQueueIds = new Set();
 async function queueClientRecordSync(p) {
+  if (p.linkedClient) return;   // v2.9: a linked client's record belongs to the client form
   clientSyncQueueIds.add(p.id);
   if (clientSyncInFlight) return;
   clientSyncInFlight = true;
@@ -1320,7 +1346,7 @@ async function queueClientRecordSync(p) {
       const ids = Array.from(clientSyncQueueIds);
       clientSyncQueueIds.clear();
       const batch = ids.map(findProspect).filter(x => x && x.clientId && x.status !== 'Won');
-      if (batch.length) await pushProspectsToClientRecords(batch);
+      if (batch.length) await queueClientRecords(() => pushProspectsToClientRecords(batch));
     }
   } catch (e) {
     showToast('\u26A0\uFE0F Client record sync failed \u2014 ' + e.message);
@@ -1413,14 +1439,18 @@ function saveContactVCard(id, slot, nameFallback) {
 async function moveFolderToClients(folderId) {
   const clientsId = await getOrCreateFolder('root', CLIENTS_FOLDER);   // v2.6: My Drive top level
   const meta = await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}?fields=parents`, { headers: { Authorization: `Bearer ${gdriveToken}` } });
+  if (!meta.ok) throw new Error('its Drive folder could not be opened (' + meta.status + ')');
   const metaData = await meta.json();
-  const currentParents = (metaData.parents || []).join(',');
-  await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}?addParents=${clientsId}&removeParents=${currentParents}`, {
+  const parents = metaData.parents || [];
+  if (parents.includes(clientsId)) return;   // v2.9: already there (retry)
+  const mv = await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}?addParents=${clientsId}&removeParents=${parents.join(',')}&fields=parents`, {
     method: 'PATCH', headers: { Authorization: `Bearer ${gdriveToken}` }
   });
+  if (!mv.ok) throw new Error('Drive refused the move (' + mv.status + ')');
+  if (!((await mv.json()).parents || []).includes(clientsId)) throw new Error('Drive did not confirm the move');
 }
 
-// Mirrors moveFolderToClients exactly, just to the Lost subfolder instead —
+// Same as moveFolderToClients, just to the Lost folder instead —
 // keeps Prospects/ clean of dead deals the same way Won keeps it clean of
 // converted ones. Same stable-ID guarantee: this is a parent change, not a
 // delete-and-recreate, so the stored Drive Folder ID stays valid.
@@ -1439,9 +1469,11 @@ async function moveFolderToLost(folderId) {
 // against it. Otherwise mints one first — the only Drive-folder-creating
 // action in the whole tracker, deliberately deferred until a quote is
 // actually needed so leads that go nowhere never create Drive clutter.
+let _unsavedMint = null;
 async function generateQuote(id) {
   const p = findProspect(id);
   if (!p) return;
+  if (isClientCard(p) && !p.clientId) { openLinkModal(id); return; }   // v2.9: link first, never a second BB number
   try {
     if (!p.clientId) {
       // Suburb and Descriptor are required on the Prospect/Client form —
@@ -1456,14 +1488,19 @@ async function generateQuote(id) {
 
       await ensureToken();
       showToast('Setting up client record...');
-      p.clientId = await mintClientId(p);
+      p.clientId = await queueClientRecords(() => mintClientId(p));
       if (p.status === 'New Lead' || p.status === 'Targeted' || p.status === 'Contacted') {
         setStatus(p, 'Engaged');
         if (!hasNextStep(p)) p.nextFollowUp = addDays(todayStr(), NEXT_STEP_DAYS.Engaged);   // v2.7: page leaves, so no prompt
       }
-      saveTracker();
+      _unsavedMint = p.id;
     }
-    window.location.href = `${QUOTE_BUILDER_URL}/?client=${encodeURIComponent(p.clientId)}&name=${encodeURIComponent(p.company)}`;
+    // v2.9: the new Client ID must be on Drive before this page closes.
+    if (_unsavedMint === p.id) {
+      if (!(await saveTracker())) { showToast(`\u26A0\uFE0F ${p.clientId} created but not saved to the Tracker yet \u2014 tap the quote button again`); return; }
+      _unsavedMint = null;
+    }
+    await leaveTo(`${QUOTE_BUILDER_URL}/?client=${encodeURIComponent(p.clientId)}&name=${encodeURIComponent(p.company)}`);
   } catch (e) {
     showToast('\u26A0\uFE0F Could not set up client record — ' + e.message);
   }
@@ -1481,6 +1518,7 @@ async function getTrackerFileId() {
     `https://www.googleapis.com/drive/v3/files?q=name='${TRACKER_FILE_NAME}' and '${trackerId}' in parents and trashed=false&fields=files(id)`,
     { headers: { Authorization: `Bearer ${gdriveToken}` } }
   );
+  if (!fr.ok) throw new Error('Drive search failed (' + fr.status + ')');   // never mistake an error for 'no file yet'
   const fd = await fr.json();
   if (fd.files && fd.files.length) { trackerFileId = fd.files[0].id; return trackerFileId; }
 
@@ -1499,17 +1537,47 @@ async function getTrackerFileId() {
 }
 
 // =====================================================================
-// ARCHIVE FILE — Lost and Thrown back (IMPORT=N) leads, kept out of the
-// main file so it only carries live leads. Same folder as the main file.
-// The first time the archive is created, a backup copy of the main file
-// is saved alongside it before anything moves.
+// TRACKER FILES (v2.9) — three files in Prospect Tracker Data:
+//   main    = Cold, Pipeline, tenders, removed      (BB_Prospect_Tracker.json)
+//   clients = Won cards                             (BB_Prospect_Tracker_Clients.json)
+//   archive = Lost, Thrown back, Existing client    (BB_Prospect_Tracker_Archive.json)
+// In memory, `prospects` holds main + clients; `archive` holds the archive.
+// Every save first checks whether a teammate changed a file since it was last
+// read and, if so, merges lead by lead (and field by field) instead of
+// overwriting. Only files that changed are written. Nothing in memory changes
+// unless the whole save works, so a failed save just retries on the next edit.
+//
+// Each file carries one hidden marker record (id SYNC_ID + file) with a token
+// per save, the tokens before it, a save count and a fingerprint of the leads.
+// - Our last token missing from that history = two phones saved at once: merge
+//   from the last copy both had.
+// - Fingerprint wrong = written by an app older than v2.9, which can't merge:
+//   leads missing from it are kept, and values it put back are ignored.
 // =====================================================================
+const SYNC_ID = '_sync_';
+const isMarker = p => String(p.id || '').startsWith(SYNC_ID);
+function leadsPrint(jsons) {
+  let a = 5381, b = 52711, n = 0;
+  for (const s of jsons) { n++; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = (a * 33 ^ c) | 0; b = (b * 31 + c) | 0; } }
+  return n + '.' + (a >>> 0).toString(36) + '.' + (b >>> 0).toString(36);
+}
+const FILE_NAMES = { main: TRACKER_FILE_NAME, clients: CLIENTS_FILE_NAME, archive: ARCHIVE_FILE_NAME };
+const FILE_KEYS = ['main', 'clients', 'archive'];
+let remoteFiles = {};        // key -> { id, sig, tok, log, rev, foreign, items: Map(lead id -> JSON) } as last read or written
+const fileHistory = { main: new Map(), clients: new Map(), archive: new Map() };   // token -> items (last few)
+let _syncLock = Promise.resolve();
+function withSyncLock(fn) { const r = _syncLock.then(fn); _syncLock = r.catch(() => {}); return r; }
+
 function isArchivable(p) { return p.status === 'Lost' || p.status === THROWN_BACK || p.status === EXISTING_CLIENT; }
+function isClientCard(p) { return p.status === 'Won'; }
+function homeFile(p) { return isArchivable(p) ? 'archive' : isClientCard(p) ? 'clients' : 'main'; }
 function allLeads() { return archiveLoaded ? prospects.concat(archive) : prospects; }
+// Undo a failed delete without losing anything loaded in the meantime.
+function restoreLeads(backup) { prospects = backup.concat(prospects.filter(p => !backup.includes(p))); }
 
 async function findTrackerFolderFile(name) {
   const fr = await fetch(
-    `https://www.googleapis.com/drive/v3/files?q=name='${name}' and '${trackerFolderId}' in parents and trashed=false&fields=files(id)`,
+    `https://www.googleapis.com/drive/v3/files?q=name='${name}' and '${trackerFolderId}' in parents and trashed=false&orderBy=createdTime&fields=files(id)`,
     { headers: { Authorization: `Bearer ${gdriveToken}` } }
   );
   if (!fr.ok) throw new Error('Drive search failed (' + fr.status + ')');
@@ -1517,12 +1585,13 @@ async function findTrackerFolderFile(name) {
   return fd.files && fd.files.length ? fd.files[0].id : null;
 }
 async function writeJsonFile(fileId, data) {
-  const res = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media`, {
+  const res = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media&fields=id,md5Checksum,headRevisionId`, {
     method: 'PATCH',
     headers: { Authorization: `Bearer ${gdriveToken}`, 'Content-Type': 'application/json' },
     body: typeof data === 'string' ? data : JSON.stringify(data)
   });
   if (!res.ok) throw new Error('Save failed (' + res.status + ')');
+  return res.json().catch(() => ({}));
 }
 function perthStamp() {
   const parts = {};
@@ -1530,50 +1599,279 @@ function perthStamp() {
     .formatToParts(new Date()).forEach(x => { parts[x.type] = x.value; });
   return `${parts.day}${parts.month}${parts.year}_${parts.hour === '24' ? '00' : parts.hour}${parts.minute}`;
 }
+function fileSig(meta) { return (meta && (meta.md5Checksum || meta.headRevisionId)) || ''; }
+
+function parseTrackerFile(text, key) {
+  const list = text.trim() ? JSON.parse(text) : [];
+  if (!Array.isArray(list)) throw new Error(FILE_NAMES[key] + ' is not readable');
+  if (!text.trim() && remoteFiles[key] && remoteFiles[key].items.size) throw new Error(FILE_NAMES[key] + ' came back empty');
+  const marker = list.find(p => p && isMarker(p)) || {};
+  const leads = list.filter(p => p && !isMarker(p));
+  const foreign = marker.print !== leadsPrint(leads.map(p => JSON.stringify(p)));
+  leads.forEach((p, i) => { if (!p.id) p.id = `PT-noid-${i}-${normKey(p.company)}`; });
+  backfillStageDates(leads);   // v2.7
+  return { tok: marker.tok || '', log: marker.log || [], rev: marker.rev || 0, foreign, items: new Map(leads.map(p => [p.id, JSON.stringify(p)])) };
+}
+// Current Drive copy of one file. Unchanged since last time = no download.
+// null = the file doesn't exist yet.
+async function pullFile(key) {
+  const cur = remoteFiles[key], headers = { Authorization: `Bearer ${gdriveToken}` };
+  const id = key === 'main' ? trackerFileId : (cur && cur.id) || await findTrackerFolderFile(FILE_NAMES[key]);
+  if (!id) return null;
+  const mr = await fetch(`https://www.googleapis.com/drive/v3/files/${id}?fields=md5Checksum,headRevisionId`, { headers });
+  if (!mr.ok) throw new Error('Drive check failed (' + mr.status + ')');
+  const sig = fileSig(await mr.json());
+  if (cur && sig && cur.sig === sig) return cur;
+  const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`, { headers });
+  if (!dl.ok) throw new Error('Fetch failed (' + dl.status + ')');
+  return { id, sig, ...parseTrackerFile(await dl.text(), key) };
+}
+async function pullFiles(keys) {
+  const got = await Promise.all(keys.map(pullFile)), next = {};
+  keys.forEach((k, i) => { if (got[i]) next[k] = got[i]; });
+  return next;
+}
+// First use of the clients / archive file: back up the main file, then create
+// it. If the backup fails, nothing moves.
+async function createTrackerFile(key) {
+  const bk = await fetch(`https://www.googleapis.com/drive/v3/files/${trackerFileId}/copy?fields=id`, {
+    method: 'POST', headers: { Authorization: `Bearer ${gdriveToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: `BB_Prospect_Tracker_backup_${perthStamp()}.json`, parents: [trackerFolderId] })
+  });
+  if (!bk.ok) throw new Error('Could not back up the tracker first (' + bk.status + ')');
+  const form = new FormData();
+  form.append('metadata', new Blob([JSON.stringify({ name: FILE_NAMES[key], parents: [trackerFolderId] })], { type: 'application/json' }));
+  form.append('file', new Blob(['[]'], { type: 'application/json' }));
+  const cr = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', {
+    method: 'POST', headers: { Authorization: `Bearer ${gdriveToken}` }, body: form
+  });
+  if (!cr.ok) throw new Error('Could not create ' + FILE_NAMES[key] + ' (' + cr.status + ')');
+  // Read back by name: if two phones created it at once, both use the oldest.
+  const st = await pullFile(key);
+  if (!st) throw new Error('Could not open ' + FILE_NAMES[key]);
+  return st;
+}
+
+// What this phone last had in common with the Drive copy of a file.
+// null = not read before.
+function commonItems(key, next) {
+  const cur = remoteFiles[key];
+  if (!cur || !next) return null;
+  if (next === cur) return cur.items;
+  if (next.foreign) return new Map([...cur.items].filter(([id]) => next.items.has(id)));   // older app: missing is not deleted
+  if (next.tok === cur.tok || next.log.includes(cur.tok)) return cur.items;
+  if (next.rev - next.log.length > cur.rev) return cur.items;   // this phone is simply a long way behind
+  // Two phones saved at once: go back to the last copy both had.
+  const seen = [next.tok, ...next.log.slice().reverse()].find(t => fileHistory[key].has(t));
+  return seen === undefined ? new Map([...cur.items].filter(([id]) => next.items.has(id))) : fileHistory[key].get(seen);
+}
+// Older app's copy of a file: where a lead holds a value this phone has already
+// seen replaced, put the newer value back (its own new edits are kept).
+function undoStaleValues(key, next) {
+  const cur = remoteFiles[key];
+  if (!cur || !next || next === cur || !next.foreign) return next && next.items;
+  const past = [...fileHistory[key].values()].filter(m => m !== cur.items), out = new Map(next.items);
+  out.forEach((json, id) => {
+    const now = cur.items.get(id);
+    if (!now || now === json) return;
+    const lead = JSON.parse(json), known = JSON.parse(now), old = past.map(m => m.get(id)).filter(Boolean).map(x => JSON.parse(x));
+    const str = JSON.stringify;
+    new Set([...Object.keys(lead), ...Object.keys(known)]).forEach(k => {
+      if (k === 'activity' || str(lead[k]) === str(known[k]) || !old.some(o => str(o[k]) === str(lead[k]))) return;
+      if (known[k] === undefined) delete lead[k]; else lead[k] = known[k];
+    });
+    lead.activity = joinActivity(known.activity, lead.activity);
+    out.set(id, str(lead));
+  });
+  return out;
+}
+// Activity from both copies, each entry once, oldest first as logged.
+function joinActivity(a, b) {
+  const out = (a || []).slice(), left = out.map(x => JSON.stringify(x));
+  (b || []).forEach(x => { const i = left.indexOf(JSON.stringify(x)); if (i > -1) left[i] = null; else out.push(x); });
+  return out.map((x, i) => ({ x, i })).sort((m, n) => String((m.x && m.x.date) || '').localeCompare(String((n.x && n.x.date) || '')) || m.i - n.i).map(o => o.x);
+}
+// One list across files. A lead in two files (a move in progress, or an older
+// app version writing it back): the latest status change wins, then archive > clients > main.
+function joinFiles(maps) {
+  const out = new Map();
+  maps.forEach(m => m && m.forEach((json, id) => {
+    if (!out.has(id) || out.get(id) === json) { out.set(id, json); return; }
+    const a = JSON.parse(out.get(id)), b = JSON.parse(json);
+    const order = (a.movedAt || 0) - (b.movedAt || 0) || (a.stageDate || '').localeCompare(b.stageDate || '');
+    const win = order > 0 ? a : b, lose = win === a ? b : a;
+    win.activity = joinActivity(win.activity, lose.activity);
+    out.set(id, JSON.stringify(win));
+  }));
+  return out;
+}
+function isClosed(s) { return s === 'Won' || s === 'Lost' || s === EXISTING_CLIENT || s === THROWN_BACK || s === REMOVED; }
+// Same lead changed here and by a teammate. Each field: whoever changed it wins,
+// both changed = this phone. Activity keeps both. Stage: a closed stage (Won,
+// Lost...) beats an open one, so a late call log can't pull a Won deal back.
+function mergeLead(baseJson, mineJson, theirsJson) {
+  const base = baseJson ? JSON.parse(baseJson) : null, mine = JSON.parse(mineJson), theirs = JSON.parse(theirsJson), out = {};
+  const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+  new Set([...Object.keys(mine), ...Object.keys(theirs)]).forEach(k => {
+    const v = (base ? same(mine[k], base[k]) : mine[k] === undefined) ? theirs[k] : mine[k];
+    if (v !== undefined) out[k] = v;
+  });
+  const bothActivity = !base || (!same(mine.activity, base.activity) && !same(theirs.activity, base.activity));
+  if (bothActivity) out.activity = joinActivity(theirs.activity, mine.activity);
+  // Client link: the ID, its folder and how it was linked always come from the same side.
+  if (mine.clientId !== theirs.clientId) {
+    const src = theirs.clientId && (!base || theirs.clientId !== base.clientId) ? theirs : out.clientId === theirs.clientId ? theirs : mine;
+    ['clientId', 'linkedClient', 'folderId', 'folderMove'].forEach(k => { if (src[k] === undefined) delete out[k]; else out[k] = src[k]; });
+  }
+  if (mine.status !== theirs.status && (!base || (mine.status !== base.status && theirs.status !== base.status))) {
+    let takeTheirs;
+    if (!base && (mine.stageDate || '') !== (theirs.stageDate || '')) takeTheirs = (theirs.stageDate || '') > (mine.stageDate || '');
+    else if (isClosed(mine.status) !== isClosed(theirs.status)) takeTheirs = isClosed(theirs.status);
+    else takeTheirs = !isClosed(mine.status) && (STATUS_RANK[theirs.status] || 0) > (STATUS_RANK[mine.status] || 0);
+    const src = takeTheirs ? theirs : mine;
+    out.status = src.status;
+    ['stageDate', 'movedAt'].forEach(k => { if (src[k]) out[k] = src[k]; else delete out[k]; });
+  }
+  return JSON.stringify(out);
+}
+function mergeLeads(base, mine, theirs) {
+  const out = new Map();
+  mine.forEach((m, id) => {
+    const b = base.get(id), t = theirs.get(id);
+    if (t === undefined) { if (b === undefined || b !== m) out.set(id, m); }   // deleted by a teammate, unless changed here
+    else out.set(id, m === t || b === t ? m : b === m ? t : mergeLead(b, m, t));
+  });
+  theirs.forEach((t, id) => { if (!mine.has(id) && base.get(id) !== t) out.set(id, t); });   // new from a teammate (deleted here = stays deleted)
+  return out;
+}
+function memoryLeads() { return new Map(prospects.concat(archive).map(p => [p.id, JSON.stringify(p)])); }
+// Puts a merged list back in memory, updating the same lead objects in place.
+function applyLeads(leads) {
+  const objs = new Map(prospects.concat(archive).map(p => [p.id, p])), main = [], arch = [];
+  let changed = objs.size !== leads.size;
+  leads.forEach((json, id) => {
+    let p = objs.get(id);
+    if (!p) { p = JSON.parse(json); changed = true; }
+    else if (JSON.stringify(p) !== json) { Object.keys(p).forEach(k => delete p[k]); Object.assign(p, JSON.parse(json)); changed = true; }
+    (isArchivable(p) && remoteFiles.archive ? arch : main).push(p);
+  });
+  if (arch.length !== archive.length) changed = true;
+  prospects = main; archive = arch;
+  return changed;
+}
+function setRemoteFiles(next) {
+  FILE_KEYS.forEach(k => {
+    if (!next[k]) return;
+    remoteFiles[k] = next[k];
+    const h = fileHistory[k];
+    const t = next[k].foreign ? 'old-app ' + next[k].sig : next[k].tok;   // an older app reuses the token for different contents
+    h.delete(t); h.set(t, next[k].items);
+    while (h.size > 8) h.delete(h.keys().next().value);
+  });
+  if (remoteFiles.archive) archiveLoaded = true;
+  if (remoteFiles.clients) clientsLoaded = true;
+}
+function mergeWithDrive(next) {
+  const mine = memoryLeads();
+  const base = joinFiles(FILE_KEYS.map(k => commonItems(k, next[k])));
+  const theirs = joinFiles(FILE_KEYS.map(k => undoStaleValues(k, next[k])));
+  return { mine, base, theirs, leads: mergeLeads(base, mine, theirs) };
+}
+function splitByFile(leads) {
+  const want = { main: new Map(), clients: new Map(), archive: new Map() };
+  leads.forEach((json, id) => want[homeFile(JSON.parse(json))].set(id, json));
+  return want;
+}
+function sameItems(a, b) { return a.size === b.size && [...a].every(([id, json]) => b.get(id) === json); }
+// Anything in memory not yet on Drive (or sitting in the wrong file)?
+function hasUnsavedLeads() {
+  const want = splitByFile(memoryLeads());
+  return FILE_KEYS.some(k => remoteFiles[k] ? !sameItems(want[k], remoteFiles[k].items) : want[k].size > 0);
+}
+// A lead changed here that a teammate has since taken out of the files read so
+// far: it may now be in one of the others.
+function movedElsewhere(m) { return [...m.mine].some(([id, json]) => m.base.has(id) && m.base.get(id) !== json && !m.theirs.has(id)); }
+// Read files from Drive and merge them into memory. Writes nothing.
+async function pullAndMerge(keys) {
+  let next = await pullFiles(FILE_KEYS.filter(k => keys.includes(k) || remoteFiles[k]));
+  let m = mergeWithDrive(next);
+  if (movedElsewhere(m) && (!next.archive || !next.clients)) { next = await pullFiles(FILE_KEYS); m = mergeWithDrive(next); }
+  setRemoteFiles(next);
+  return applyLeads(m.leads);
+}
+async function writeTrackerFile(key, st, items) {
+  const tok = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  // Saving over an older app's copy: carry on our own history as well, so idle phones still recognise it.
+  const own = st.foreign && remoteFiles[key];
+  const log = [...new Set([...st.log, st.tok, ...(own ? [...own.log, own.tok] : [])])].slice(-120);
+  // Marker looks like an already-hidden lead, so older app versions ignore it and keep it.
+  const marker = { id: SYNC_ID + key, company: '', state: '', bdm: '', status: key === 'archive' ? THROWN_BACK : REMOVED, activity: [], stageDate: '2026-01-01', tok, log, rev: Math.max(st.rev || 0, (own && own.rev) || 0) + 1, print: leadsPrint(items.values()) };
+  const meta = await writeJsonFile(st.id, '[' + [...items.values(), JSON.stringify(marker)].join(',') + ']');
+  return { id: st.id, sig: fileSig(meta), tok, log, rev: marker.rev, foreign: false, items };
+}
+async function syncSave(tries = 0) {
+  let next = await pullFiles(FILE_KEYS.filter(k => k !== 'archive' || remoteFiles.archive));
+  let m = mergeWithDrive(next);
+  // Archive needed: something to archive, or a lead changed here that a teammate has since moved out of the other files.
+  const needArchive = !next.archive && (splitByFile(m.leads).archive.size > 0 || movedElsewhere(m));
+  if (needArchive) next.archive = await pullFile('archive') || await createTrackerFile('archive');
+  if (!next.clients && splitByFile(m.leads).clients.size) next.clients = await createTrackerFile('clients');
+  m = mergeWithDrive(next);   // again: more files, and any edits made while waiting
+  const want = splitByFile(m.leads), keys = FILE_KEYS.filter(k => next[k]);
+  if (FILE_KEYS.some(k => !next[k] && want[k].size)) throw new Error('Changed while saving');   // retried on the next edit
+  // A lead changing files is written to its new file before it leaves the old
+  // one, so it's always in at least one.
+  const leaving = k => [...next[k].items].filter(([id]) => !want[k].has(id) && m.leads.has(id));
+  const arriving = k => [...want[k].keys()].some(id => !next[k].items.has(id) && keys.some(o => o !== k && next[o].items.has(id)));
+  const out = Object.assign({}, next);
+  for (const k of keys.filter(arriving)) out[k] = await writeTrackerFile(k, out[k], new Map([...want[k], ...leaving(k)]));
+  // Before taking a moved lead out of its old file, make sure nobody has just
+  // rewritten the new one. If they have, start again from what's there now.
+  for (const k of keys.filter(arriving)) {
+    const mr = await fetch(`https://www.googleapis.com/drive/v3/files/${out[k].id}?fields=md5Checksum,headRevisionId`, { headers: { Authorization: `Bearer ${gdriveToken}` } });
+    if (!mr.ok) throw new Error('Drive check failed (' + mr.status + ')');
+    if (fileSig(await mr.json()) === out[k].sig) continue;
+    if (tries >= 3) throw new Error('someone else is saving');
+    const now = mergeLeads(m.mine, memoryLeads(), m.leads);
+    setRemoteFiles(out); applyLeads(now);
+    return (await syncSave(tries + 1)) || true;
+  }
+  for (const k of keys) if (!sameItems(want[k], out[k].items)) out[k] = await writeTrackerFile(k, out[k], want[k]);
+  // Saved. Bring memory up to date, keeping anything typed during the save.
+  const now = mergeLeads(m.mine, memoryLeads(), m.leads);
+  setRemoteFiles(out);
+  return applyLeads(now);
+}
+// A few seconds after a save, check that a teammate saving at the same moment
+// didn't overwrite it. Nothing downloads unless a file has changed.
+let _recheckTimer = null;
+function recheckSoon() {
+  clearTimeout(_recheckTimer);
+  _recheckTimer = setTimeout(() => {
+    if (!tokenLive()) return;
+    withSyncLock(() => pullAndMerge([])).then(changed => { if (changed) renderWhenIdle(); if (hasUnsavedLeads()) saveTracker(); }).catch(() => {});
+  }, 4000 + Math.random() * 3000);
+}
 async function loadArchive() {
   if (!trackerFolderId || !trackerFileId) { trackerFileId = null; await getTrackerFileId(); }
-  let id = await findTrackerFolderFile(ARCHIVE_FILE_NAME);
-  if (!id) {
-    // One-time migration: back up the main file first. If the backup fails, nothing moves.
-    const bk = await fetch(`https://www.googleapis.com/drive/v3/files/${trackerFileId}/copy?fields=id`, {
-      method: 'POST', headers: { Authorization: `Bearer ${gdriveToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: `BB_Prospect_Tracker_backup_${perthStamp()}.json`, parents: [trackerFolderId] })
-    });
-    if (!bk.ok) throw new Error('Could not back up the tracker before archiving (' + bk.status + ')');
-    const form = new FormData();
-    form.append('metadata', new Blob([JSON.stringify({ name: ARCHIVE_FILE_NAME, parents: [trackerFolderId] })], { type: 'application/json' }));
-    form.append('file', new Blob(['[]'], { type: 'application/json' }));
-    const cr = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', {
-      method: 'POST', headers: { Authorization: `Bearer ${gdriveToken}` }, body: form
-    });
-    if (!cr.ok) throw new Error('Could not create the archive file (' + cr.status + ')');
-    id = (await cr.json()).id;
-  }
-  const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`, { headers: { Authorization: `Bearer ${gdriveToken}` } });
-  if (!dl.ok) throw new Error('Archive fetch failed (' + dl.status + ')');
-  const text = await dl.text();
-  const driveArchive = text.trim() ? JSON.parse(text) : [];
-  backfillStageDates(driveArchive);   // v2.7
-  // Keep in-memory archive records only if they hold unsaved changes.
-  const unsaved = JSON.stringify(archive) !== lastArchiveJson;
-  const driveIds = new Set(driveArchive.map(p => p.id));
-  archive = unsaved ? [...archive.filter(p => !driveIds.has(p.id)), ...driveArchive] : driveArchive;
-  lastArchiveJson = JSON.stringify(driveArchive);
-  archiveFileId = id;
-  archiveLoaded = true;
-  dedupeAcrossFiles();
+  await withSyncLock(async () => {
+    await pullAndMerge(FILE_KEYS);
+    if (!remoteFiles.archive) setRemoteFiles({ archive: await createTrackerFile('archive') });
+    archiveLoaded = true;
+  });
 }
 function ensureArchiveLoaded() {
   if (archiveLoaded) return Promise.resolve();
   if (!_archivePromise) _archivePromise = loadArchive().finally(() => { _archivePromise = null; });
   return _archivePromise;
 }
-// A lead id in both files (an interrupted move, or an older app version
-// writing an archived lead back): the archive copy wins.
-function dedupeAcrossFiles() {
-  if (!archiveLoaded) return;
-  const aIds = new Set(archive.map(p => p.id));
-  if (prospects.some(p => aIds.has(p.id))) prospects = prospects.filter(p => !aIds.has(p.id));
+// Redraw after a background merge, but never while someone is typing on a card.
+let _renderWait = null;
+function renderWhenIdle() {
+  clearTimeout(_renderWait);
+  const el = document.activeElement, dash = document.getElementById('dashboard');
+  if (el && dash && dash.contains(el) && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) { _renderWait = setTimeout(renderWhenIdle, 800); return; }
+  render();
 }
 
 // Resolves gdriveToken + trackerFileId. Idempotent — if already connected
@@ -1602,22 +1900,15 @@ async function connectDrive() {
 // connectDrive() which short-circuits once already connected — this is
 // what makes Load useful as an explicit "pull the latest" even mid-session.
 async function fetchAndMergeProspects() {
-  const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${trackerFileId}?alt=media`, { headers: { Authorization: `Bearer ${gdriveToken}` } });
-  if (!dl.ok) throw new Error('Fetch failed (' + dl.status + ')');
-  const text = await dl.text();
-  const driveProspects = text.trim() ? JSON.parse(text) : [];
-  backfillStageDates(driveProspects);   // v2.7
-  const driveIds = new Set(driveProspects.map(p => p.id));
-  const localOnly = prospects.filter(p => !driveIds.has(p.id));
-  prospects = [...localOnly, ...driveProspects];
+  await withSyncLock(() => pullAndMerge(['main']));
   const leadCount = prospects.filter(p => p.status !== TENDER).length;
   setAuthStatus(`${leadCount} prospect${leadCount!==1?'s':''}`);
   render();
-  // Refresh the archive too if it's already in use this session.
-  if (archiveLoaded) { archiveLoaded = false; ensureArchiveLoaded().then(render).catch(() => {}); }
-  // Lost / Thrown back leads still in the main file (first run, or saved by an
-  // older app version): move them to the archive.
-  if (prospects.some(isArchivable)) setTimeout(() => saveTracker(), 0);
+  // v2.9: clients come in behind the leads so the first screen isn't held up.
+  // Then anything in the wrong file (or not yet on Drive) is saved.
+  withSyncLock(() => pullAndMerge(['main', 'clients']))
+    .then(() => { clientsLoaded = true; renderWhenIdle(); if (hasUnsavedLeads()) saveTracker(); })
+    .catch(() => showToast('⚠️ Clients could not be loaded — tap ⟳ to retry'));
 }
 
 // Explicit Load button — connect if needed, then always refresh, so it
@@ -1656,54 +1947,47 @@ async function ensureConnected() {
   }
 }
 
+let _saveRun = null, _saveNext = null;
 async function saveTracker() {
   const connected = await ensureConnected();
   if (!connected) {
-    setSaveStatus('error', 'Not connected \u2014 will retry on your next edit');
-    showToast('\u26A0\uFE0F Could not connect to Drive \u2014 will retry automatically');
+    setSaveStatus('error', 'Not connected — will retry on your next edit');
+    showToast('⚠️ Could not connect to Drive — will retry automatically');
     return false;
   }
-  // Coalesce rapid successive saves (e.g. two quick taps) into one write —
-  // last state always wins, matches the documented storage limitation.
-  if (saveInFlight) { saveQueued = true; return true; }
-  saveInFlight = true;
-  setSaveStatus('saving', 'Saving...');
-  let ok = false, moved = false;
-  try {
-    // Archive moves first. Any failure here leaves leads where they are and the
-    // main save still goes ahead.
-    try {
-      if (prospects.some(isArchivable) || (archiveLoaded && archive.some(p => !isArchivable(p)))) await ensureArchiveLoaded();
-      if (archiveLoaded) {
-        dedupeAcrossFiles();
-        const toArchive = prospects.filter(isArchivable), toMain = archive.filter(p => !isArchivable(p));
-        if (toArchive.length || toMain.length) {
-          // Write order keeps every lead in at least one file at all times.
-          if (toMain.length) await writeJsonFile(trackerFileId, prospects.concat(toMain));
-          const newArchive = archive.filter(isArchivable).concat(toArchive);
-          const snap = JSON.stringify(newArchive);
-          await writeJsonFile(archiveFileId, snap);
-          archive = newArchive; lastArchiveJson = snap;
-          prospects = prospects.filter(p => !toArchive.includes(p)).concat(toMain.filter(p => !prospects.includes(p)));
-          moved = true;
-        } else {
-          const snap = JSON.stringify(archive);
-          if (snap !== lastArchiveJson) { await writeJsonFile(archiveFileId, snap); lastArchiveJson = snap; }
-        }
-      }
-    } catch (e) { /* archive unreachable: retried on the next save */ }
-    await writeJsonFile(trackerFileId, prospects);
-    setSaveStatus('saved', 'Saved \u2014 ' + new Date().toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit' }));
-    ok = true;
-  } catch (e) {
-    setSaveStatus('error', 'Save failed \u2014 will retry on your next edit');
-    showToast(gdriveToken ? '\u26A0\uFE0F Save failed — ' + e.message : '\u26A0\uFE0F Google sign-in expired \u2014 tap Load (or your next change) to reconnect and save');
-  } finally {
-    saveInFlight = false;
-    if (moved) render();
-    if (saveQueued) { saveQueued = false; saveTracker(); }
+  // Rapid successive saves (e.g. two quick taps) share one follow-up write.
+  if (_saveRun) {
+    if (!_saveNext) _saveNext = _saveRun.then(() => { _saveNext = null; return startSave(); });
+    return _saveNext;
   }
-  return ok;
+  return startSave();
+}
+function startSave() {
+  const run = runSave().finally(() => { if (_saveRun === run) _saveRun = null; });
+  _saveRun = run;
+  return run;
+}
+async function runSave() {
+  setSaveStatus('saving', 'Saving...');
+  try {
+    const changed = await withSyncLock(syncSave);
+    setSaveStatus('saved', 'Saved — ' + new Date().toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit' }));
+    if (changed) renderWhenIdle();
+    recheckSoon();
+    return true;
+  } catch (e) {
+    setSaveStatus('error', 'Save failed — will retry on your next edit');
+    showToast(gdriveToken ? '⚠️ Save failed — ' + e.message : '⚠️ Google sign-in expired — tap Load (or your next change) to reconnect and save');
+    return false;
+  }
+}
+// Opening another app ends this page: finish saving first (12 s at most), and
+// ask before leaving anything unsaved behind.
+async function leaveTo(url) {
+  const save = hasUnsavedLeads() ? saveTracker() : _saveNext || _saveRun;
+  await Promise.race([Promise.all([save, _notesLogQueue]), new Promise(r => setTimeout(r, 12000))]);
+  if (hasUnsavedLeads() && !confirm('Your last changes have not saved to Drive yet.\n\nLeave anyway and lose them?')) return;
+  window.location.href = url;
 }
 
 // Explicit manual save for the Save button — auto-save already fires on
@@ -1794,6 +2078,7 @@ function quoteHistoryMap(rows) {
 }
 // Targeted = put on the Pipeline by hand, no contact made yet.
 const PIPELINE_STATUSES = ['Targeted','Contacted','Engaged','Quoted','Negotiating','Won'];
+const OPEN_STAGES = PIPELINE_STATUSES.filter(s => s !== 'Won');   // v2.9: Pipeline tab; Won has its own Clients tab
 
 // =====================================================================
 // v2.7 — KEEP DEALS MOVING: stage dates, stalled flag, next step, quote chase
@@ -1809,6 +2094,7 @@ let healthFilter = null;   // Pipeline chips: null | 'stalled' | 'nonext'
 function setStatus(p, s) {
   if (!p || p.status === s) return false;
   p.status = s;
+  p.movedAt = Date.now();   // v2.9: which copy is newer when a card changes files
   p.stageDate = todayStr();
   if (s === 'Quoted' && !p.quotedDate) p.quotedDate = todayStr();
   return true;
@@ -2278,9 +2564,10 @@ async function importPastedResearch() {
 
 // Cold <-> Pipeline. Switching resets the stage filter (stages only apply to Pipeline).
 function setViewMode(mode) {
-  viewMode = ['cold', 'today'].includes(mode) ? mode : 'pipeline';
+  viewMode = ['cold', 'today', 'clients'].includes(mode) ? mode : 'pipeline';
   stageFilter.clear();
   document.getElementById('viewTabPipeline').classList.toggle('active', viewMode === 'pipeline');
+  document.getElementById('viewTabClients').classList.toggle('active', viewMode === 'clients');
   document.getElementById('viewTabCold').classList.toggle('active', viewMode === 'cold');
   document.getElementById('viewTabToday').classList.toggle('active', viewMode === 'today');
   render();
@@ -2627,6 +2914,7 @@ function planMerge(keeper, src) {
 }
 function applyMerge(keeper, src, plan, how) {
   Object.assign(keeper, plan.fills);
+  if (src.linkedClient && keeper.clientId === src.clientId) { keeper.linkedClient = true; if (src.folderId) keeper.folderId = src.folderId; }   // v2.9
   if (isPQ(src) || (src.quotes && src.quotes.length)) pqAttachTo(keeper, src);   // v2.5: quote history travels with the merge
   if (plan.fills.streetAddress || plan.fills.suburb) { delete keeper.lat; delete keeper.lng; delete keeper.geoAddr; delete keeper.geoFailed; delete keeper.geoApprox; }
   const today = todayStr();
@@ -2709,7 +2997,7 @@ async function mergePair(i) {
   applyMerge(x.keeper, x.src, plan, `from duplicate "${x.src.company}"`);
   prospects = prospects.filter(p => p !== x.src);
   const saved = await saveTracker();
-  if (!saved) { Object.assign(x.keeper, JSON.parse(before)); prospects = backup; alert('Could not save to Drive, so nothing changed. Tap Load and try again.'); }
+  if (!saved) { Object.assign(x.keeper, JSON.parse(before)); restoreLeads(backup); alert('Could not save to Drive, so nothing changed. Tap Load and try again.'); }
   else showToast(`✅ Merged into ${x.keeper.company}`);
   render(); renderDuplicates();
   if (saved && x.keeper.streetAddress && !hasCoords(x.keeper)) geocodeMissing([x.keeper]).then(n => { if (n) saveTracker(); }).catch(() => {});
@@ -2726,7 +3014,7 @@ async function removeClientLead(i) {
   const backup = prospects.slice();
   prospects = prospects.filter(p => p !== x.p);
   const saved = await saveTracker();
-  if (!saved) { prospects = backup; alert('Could not save to Drive, so nothing changed.'); }
+  if (!saved) { restoreLeads(backup); alert('Could not save to Drive, so nothing changed.'); }
   else showToast(`Removed ${x.p.company}`);
   render(); renderDuplicates();
 }
@@ -2739,7 +3027,12 @@ function notClient(i) {
 // Existing BioBlue clients from Client Records, so research never brings one back.
 // Loaded in the background after Load (and when Research opens), cached for the day.
 let clientNamesCache = (() => { try { return JSON.parse(localStorage.getItem('bb_client_names') || '{}'); } catch (e) { return {}; } })();
-async function loadClientNames() {
+let _namesPromise = null;
+function loadClientNames() {   // v2.9: callers share a read already in progress
+  if (!_namesPromise) _namesPromise = readClientNames().finally(() => { _namesPromise = null; });
+  return _namesPromise;
+}
+async function readClientNames() {
   if (!tokenLive() || clientNamesCache.loading) return;
   clientNamesCache.loading = true;
   try {
@@ -2759,7 +3052,7 @@ async function loadClientNames() {
         .map(h => phoneKey(r[h])).filter(Boolean);
       const emails = ['Business Contact Email', 'KDM Email', 'Logistics Email', 'Admin Contact Email', 'Other Contact Email'].map(h => emailKey(r[h])).filter(Boolean);
       recs.push({ id: String(r['Client ID'] || ''), n: nm, s: site, sub: String(r['Suburb'] || ''), st: String(r['State'] || ''),
-        a: addrKey(r['Street Address'], r['Suburb']), ph: [...new Set(phones)], em: [...new Set(emails)], cust: !!String(r['Customer \u2713'] || '').trim() });
+        a: addrKey(r['Street Address'], r['Suburb']), ph: [...new Set(phones)], em: [...new Set(emails)], cust: !!String(r['Customer \u2713'] || '').trim(), f: String(r['Drive Folder ID'] || '').trim() });
     });
     // Client folders in the BioBlue Audits Drive folder ("Company – Site (Suburb, STATE)").
     const folders = [];
@@ -3272,7 +3565,7 @@ async function clearColdList() {
   const backup = prospects.slice();
   prospects = prospects.filter(p => !gone.has(p));
   const saved = await saveTracker();
-  if (!saved) { prospects = backup; render(); alert('Could not save to Drive, so nothing was cleared. Tap Load and try again.'); return; }
+  if (!saved) { restoreLeads(backup); render(); alert('Could not save to Drive, so nothing was cleared. Tap Load and try again.'); return; }
   render();
   showToast(`\uD83E\uDDF9 Cleared ${gone.size} lead${gone.size !== 1 ? 's' : ''}. Ready for fresh research.`);
 }
@@ -3533,6 +3826,7 @@ function undoRemoveLead() {
   if (kind === 'client') { undoExistingClient(p, prevStatus, prevStage); return; }
   if (!p || p.status !== REMOVED) return;
   p.status = prevStatus;
+  p.movedAt = Date.now();
   if (prevStage) p.stageDate = prevStage; else delete p.stageDate;
   delete p.removedReason; delete p.removedDate;
   p.activity.push({ date: todayStr(), type: 'note', text: `Remove undone by ${currentBDM}` });
@@ -3965,6 +4259,8 @@ function parseCardText(text) {
 // Tracker's own id stands in for it in the Client ID column.
 // =====================================================================
 let _notesLogQueue = Promise.resolve();
+// v2.9: everything that rewrites Client Records takes its turn here, so one can't undo another.
+function queueClientRecords(fn) { const job = _notesLogQueue.then(fn); _notesLogQueue = job.catch(() => {}); return job; }
 function syncActivityToNotesLog(p, activityText) {
   _notesLogQueue = _notesLogQueue
     .then(() => doSyncActivityToNotesLog(p, activityText))
@@ -3990,7 +4286,7 @@ async function doSyncActivityToNotesLog(p, activityText) {
   const newWb = XLSX.utils.book_new();
   if (wb.Sheets['Client Records']) XLSX.utils.book_append_sheet(newWb, wb.Sheets['Client Records'], 'Client Records');
   XLSX.utils.book_append_sheet(newWb, newNotesWs, 'Notes Log');
-  const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array' });
+  const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array', compression: true });
   const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   const up = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${sheetId}?uploadType=media`, {
     method: 'PATCH', headers: { Authorization: `Bearer ${gdriveToken}`, 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }, body: blob
@@ -4015,7 +4311,9 @@ function logActivity(id, type, text) {
   // v2.7: while Quoted, a touch sets the quote chase instead (3 → 7 → 14).
   const chased = quoteChaseAfterTouch(p, type);
   const suggested = addDays(todayStr(), 7);
-  if (!chased && (!p.nextFollowUp || p.nextFollowUp < todayStr())) p.nextFollowUp = suggested;
+  // v2.9: clients get no automatic follow-up; a call, email or visit clears one that was due.
+  if (isClientCard(p)) { if (TOUCH_TYPES.includes(type) && p.nextFollowUp && p.nextFollowUp <= todayStr()) p.nextFollowUp = null; }
+  else if (!chased && (!p.nextFollowUp || p.nextFollowUp < todayStr())) p.nextFollowUp = suggested;
   saveTracker();
   render();
   if (wasCold && p.status !== 'New Lead') showToast(`${p.company} moved from Cold into Pipeline (${p.status})`);
@@ -4064,59 +4362,187 @@ function changeStatus(id, newStatus) {
   else if (changed) promptNextStep([p]);
   saveTracker();
   render();
-  // Won is the trigger to move the Drive folder out of Prospects/ into
-  // Clients/ — only fires once, and only if a folder actually exists yet
-  // (a lead could reach Won without ever generating a quote, e.g. if
-  // Michael onboards them directly via Complete Client Details instead).
-  if (newStatus === 'Won' && !wasWon && p.clientId) {
-    ensureToken().then(() => moveClientFolderOnWon(p)).catch(() => {
-      showToast('\u26A0\uFE0F Could not move folder to Clients — tap Won again to retry');
+  // Won moves the card to the Clients tab and its Drive folder from Prospects/
+  // to Clients/. v2.9: the client form is only offered once the move has
+  // finished, because leaving the page used to cut it off.
+  if (newStatus === 'Won' && !wasWon) {
+    if (!p.clientId) { showToast(`${p.company} is now in Clients \u2014 open it there to link its client record`); return; }
+    if (p.linkedClient) { showToast(`${p.company} is now in Clients`); return; }
+    finishWon(p).then(ok => {
+      if (ok && p.status === 'Won' && confirm(`${p.company} marked Won and moved to Clients.\n\nContinue to the client form to complete the remaining details now?`)) promoteToClient(p.id);
     });
-    // Closes the loop the hard-gate message in promoteToClient() points
-    // to — the moment Won is actually set, offer the direct next step
-    // rather than relying on remembering to come back and tap Complete
-    // Client Details separately.
-    const goNow = confirm(`${p.company} marked Won.\n\nContinue straight to the client form to complete the remaining details now?`);
-    if (goNow) {
-      window.location.href = `${PROSPECT_FORM_URL}/?client=${encodeURIComponent(p.clientId)}&name=${encodeURIComponent(p.company)}`;
-    }
   }
 }
+
+// v2.9: Won → folder to Clients + Customer ✓. Only reports success once Drive
+// confirms both. `folderMove` stays on the card until then, so a failed or
+// interrupted move shows a Retry.
+const _folderMoves = new Set();
+async function finishWon(p) {
+  if (!p.clientId || p.linkedClient || _folderMoves.has(p.id)) return false;
+  _folderMoves.add(p.id);
+  p.folderMove = 'pending';
+  saveTracker(); render();
+  showToast('Moving folder to Clients…');
+  let ok = false;
+  try {
+    await ensureToken();
+    await queueClientRecords(() => moveClientFolderOnWon(p));
+    delete p.folderMove;
+    ok = true;
+    showToast('✅ Moved to Clients folder');
+  } catch (e) {
+    p.folderMove = 'failed';
+    showToast('⚠️ Folder not moved — ' + e.message + '. Tap Retry on the card.');
+  } finally {
+    _folderMoves.delete(p.id);
+  }
+  saveTracker(); renderWhenIdle();
+  return ok;
+}
+function retryFolderMove(id) { const p = findProspect(id); if (p) finishWon(p); }
 
 async function moveClientFolderOnWon(p) {
-  try {
-    const rootId = await getDriveRootId();
-    const sheetId = await getOrCreateAdminSheetId(rootId);
-    const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${sheetId}?alt=media`, { headers: { Authorization: `Bearer ${gdriveToken}` } });
-    const ab = await dl.arrayBuffer();
-    const wb = XLSX.read(new Uint8Array(ab), { type: 'array' });
-    const ws = wb.Sheets['Client Records'];
-    const rows = XLSX.utils.sheet_to_json(ws, { header: 1 });
-    const headers = rows[0] || [];
-    const idCol = headers.indexOf('Client ID');
-    const folderCol = headers.indexOf('Drive Folder ID');
-    const custCol = headers.indexOf('Customer \u2713');
-    const rowIdx = rows.findIndex((r, i) => i > 0 && (r[idCol] || '') === p.clientId);
-    if (rowIdx === -1) return;
-    const folderId = rows[rowIdx][folderCol];
-    if (folderId) await moveFolderToClients(folderId);
-    if (custCol > -1) rows[rowIdx][custCol] = '\u2713';
-    const newWs = XLSX.utils.aoa_to_sheet(rows);
-    const newWb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(newWb, newWs, 'Client Records');
-    if (wb.Sheets['Notes Log']) XLSX.utils.book_append_sheet(newWb, wb.Sheets['Notes Log'], 'Notes Log');
-    const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array' });
-    const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-    await fetch(`https://www.googleapis.com/upload/drive/v3/files/${sheetId}?uploadType=media`, {
-      method: 'PATCH', headers: { Authorization: `Bearer ${gdriveToken}`, 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }, body: blob
-    });
-    showToast('Moved to Clients folder');
-  } catch (e) {
-    showToast('\u26A0\uFE0F Folder move failed — ' + e.message);
-  }
+  const rootId = await getDriveRootId();
+  const sheetId = await getOrCreateAdminSheetId(rootId);
+  const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${sheetId}?alt=media`, { headers: { Authorization: `Bearer ${gdriveToken}` } });
+  if (!dl.ok) throw new Error('Client Records could not be opened (' + dl.status + ')');
+  const ab = await dl.arrayBuffer();
+  const wb = XLSX.read(new Uint8Array(ab), { type: 'array' });
+  const ws = wb.Sheets['Client Records'];
+  if (!ws) throw new Error('Client Records tab not found');
+  const rows = XLSX.utils.sheet_to_json(ws, { header: 1 });
+  const headers = rows[0] || [];
+  const idCol = headers.indexOf('Client ID');
+  const folderCol = headers.indexOf('Drive Folder ID');
+  const custCol = headers.indexOf('Customer ✓');
+  const rowIdx = rows.findIndex((r, i) => i > 0 && (r[idCol] || '') === p.clientId);
+  if (rowIdx === -1) throw new Error(p.clientId + ' is not in Client Records');
+  const folderId = rows[rowIdx][folderCol];
+  const noFolder = () => { if (!folderId) throw new Error(p.clientId + ' has no Drive folder in Client Records'); };
+  if (folderId) { await moveFolderToClients(folderId); p.folderId = folderId; }
+  if (custCol === -1 || rows[rowIdx][custCol] === '✓') { noFolder(); return; }
+  rows[rowIdx][custCol] = '✓';
+  const newWs = XLSX.utils.aoa_to_sheet(rows);
+  const newWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(newWb, newWs, 'Client Records');
+  if (wb.Sheets['Notes Log']) XLSX.utils.book_append_sheet(newWb, wb.Sheets['Notes Log'], 'Notes Log');
+  const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array', compression: true });
+  const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  const up = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${sheetId}?uploadType=media`, {
+    method: 'PATCH', headers: { Authorization: `Bearer ${gdriveToken}`, 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }, body: blob
+  });
+  if (!up.ok) throw new Error('Client Records could not be updated (' + up.status + ')');
+  noFolder();   // Customer tick saved, but there was nothing to move
 }
 
-// Mirrors moveClientFolderOnWon exactly — same lookup, same write pattern —
+// =====================================================================
+// CLIENT CARDS (v2.9) — Won cards live in the Clients tab. A Won card with no
+// Client ID is linked to its existing Client Records row rather than getting a
+// second BB number; a linked client's Drive folder stays where it is.
+// =====================================================================
+function clientActionsHtml(p) {
+  if (!isClientCard(p)) return '';
+  const warn = !p.clientId
+    ? `<div class="client-warn">Not linked to a client record yet.<div class="qe-btns"><button class="qa-btn" onclick="openLinkModal('${p.id}')">Link to client record</button></div></div>`
+    : _folderMoves.has(p.id) ? '<div class="client-warn">Moving the Drive folder to Clients…</div>'
+    : p.folderMove ? `<div class="client-warn">The Drive folder hasn't been moved to Clients yet.<div class="qe-btns"><button class="qa-btn" onclick="retryFolderMove('${p.id}')">Retry</button></div></div>`
+    : '';
+  return warn + (p.clientId
+    ? `<div class="client-actions"><button class="qa-btn" onclick="generateQuote('${p.id}')">New quote</button><button class="qa-btn" onclick="promoteToClient('${p.id}')">Client details</button><button class="qa-btn" onclick="openClientFolder('${p.id}')">Drive folder</button></div>
+      <div class="client-note">${escapeHtml(p.clientId)}${p.linkedClient || p.folderMove === 'failed' ? ` · <button class="link-btn" onclick="openLinkModal('${p.id}')">Change link</button>` : ''}<br>Update contacts and address in Client details. Edits on this card don't reach Client Records.</div>`
+    : '');
+}
+async function openClientFolder(id) {
+  const p = findProspect(id);
+  if (!p) return;
+  const url = f => `https://drive.google.com/drive/folders/${encodeURIComponent(f)}`;
+  const known = p.folderId || ((clientNamesCache.recs || []).find(r => r.id === p.clientId) || {}).f;
+  if (known) { window.open(url(known), '_blank', 'noopener'); return; }
+  showToast('Finding the folder…');
+  try {
+    await ensureToken();
+    await loadClientNames();
+    const f = ((clientNamesCache.recs || []).find(r => r.id === p.clientId) || {}).f;
+    showToast(f ? 'Folder found — tap Drive folder again' : `⚠️ No Drive folder on record for ${p.clientId}`);
+  } catch (e) { showToast('⚠️ Could not look up the folder — ' + e.message); }
+}
+
+let _linkId = null, _linkLoading = false, _linkFresh = false;
+function openLinkModal(id) {
+  const p = findProspect(id);
+  if (!p) return;
+  _linkId = id;
+  document.getElementById('linkTitle').textContent = 'Link ' + p.company;
+  document.getElementById('linkSearch').value = '';
+  document.getElementById('linkModal').classList.add('open');
+  refreshLinkList();   // always a fresh read, so a record made today is there
+}
+function closeLinkModal() { _linkId = null; document.getElementById('linkModal').classList.remove('open'); }
+async function refreshLinkList() {
+  _linkLoading = true; _linkFresh = false; renderLinkList();
+  try { await ensureToken(); await loadClientNames(); _linkFresh = (clientNamesCache.recs || []).length > 0; }
+  catch (e) { showToast('⚠️ Could not read Client Records — ' + e.message); }
+  _linkLoading = false; renderLinkList();
+}
+function linkMatches(p, query) {
+  const words = s => String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const typed = words(query), recs = (clientNamesCache.recs || []).filter(r => r.id);
+  if (typed.length) return recs.filter(r => { const h = `${r.id} ${r.n} ${r.s} ${r.sub} ${r.st}`.toLowerCase(); return typed.every(w => h.includes(w)); }).slice(0, 40);
+  // Nothing typed: best matches on the company name, then suburb.
+  const name = [...new Set(words(p.company))].filter(w => w.length > 1 && !['pty', 'ltd', 'the', 'and'].includes(w)), sub = normKey(p.suburb);
+  const scored = recs.map(r => { const h = words(`${r.n} ${r.s}`); const hits = name.filter(w => h.includes(w)).length; return { r, score: hits ? hits + (sub && normKey(r.sub) === sub ? 0.5 : 0) : 0 }; }).filter(x => x.score > 0).sort((a, b) => b.score - a.score);
+  const strong = scored.filter(x => x.score >= 2);   // one shared word only counts if nothing better (e.g. a misspelt name)
+  return (strong.length ? strong : scored).slice(0, 15).map(x => x.r);
+}
+function renderLinkList() {
+  const p = findProspect(_linkId), el = document.getElementById('linkList');
+  if (!p || !el) return;
+  // "Create new" only once the real list has been read, so a failed read can't lead to a duplicate.
+  document.getElementById('linkNew').style.display = p.clientId || _linkLoading || !_linkFresh ? 'none' : '';
+  if (_linkLoading) { el.innerHTML = '<div class="empty-note">Reading Client Records…</div>'; return; }
+  const list = linkMatches(p, document.getElementById('linkSearch').value);
+  el.innerHTML = list.length
+    ? list.map(r => `<button class="link-rec" data-id="${escapeHtml(r.id)}" onclick="linkClient(this.dataset.id)"><b>${escapeHtml(r.id)}</b> ${escapeHtml(r.s || r.n)}${r.s ? '' : escapeHtml(r.sub ? ` (${r.sub}, ${r.st})` : '')}</button>`).join('')
+    : !_linkFresh ? '<div class="empty-note">Client Records could not be read — tap Refresh list.</div>'
+    : '<div class="empty-note">No match — search by company, site, suburb or BB number.</div>';
+}
+function linkClient(recId) {
+  const p = findProspect(_linkId), r = (clientNamesCache.recs || []).find(x => x.id === recId);
+  if (!p || !r) return;
+  const other = allLeads().find(x => x !== p && x.clientId === recId);
+  if (!confirm(`Link ${p.company} to ${r.id} — ${r.s || r.n}?${other ? `\n\nNote: ${other.company} is already linked to ${r.id}.` : ''}`)) return;
+  p.clientId = r.id;
+  p.linkedClient = true;
+  if (r.f) p.folderId = r.f; else delete p.folderId;
+  delete p.folderMove;
+  if (!p.activity) p.activity = [];
+  p.activity.push({ date: todayStr(), type: 'note', text: `Linked to client record ${r.id} by ${currentBDM}` });
+  closeLinkModal();
+  saveTracker(); render();
+  showToast(`✅ Linked to ${r.id}`);
+}
+// No record to link to: create one, then file its folder under Clients.
+let _creatingClient = false;
+async function createClientRecord() {
+  const p = findProspect(_linkId);
+  if (!p || p.clientId || _creatingClient || !_linkFresh) return;
+  if (!confirm(`Create a new client record for ${p.company}?\n\nOnly do this if it isn't in the list. It gets a new BB number and a new Drive folder.`)) return;
+  _creatingClient = true;
+  closeLinkModal();
+  try {
+    await ensureToken();
+    showToast('Setting up client record...');
+    p.clientId = await queueClientRecords(() => mintClientId(p));
+    _unsavedMint = p.id;
+    if (await saveTracker()) _unsavedMint = null;
+    await finishWon(p);
+  } catch (e) {
+    showToast('⚠️ Could not set up client record — ' + e.message);
+  } finally { _creatingClient = false; }
+}
+
+// Same lookup and write pattern as moveClientFolderOnWon,
 // but moves to Lost/ and writes Record Status instead of Customer ✓. Only
 // fires if a Client ID already exists (a quote was generated before this
 // fell through); a lead marked Lost before ever reaching that point has no
@@ -4143,7 +4569,7 @@ async function moveClientFolderOnLost(p) {
     const newWb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(newWb, newWs, 'Client Records');
     if (wb.Sheets['Notes Log']) XLSX.utils.book_append_sheet(newWb, wb.Sheets['Notes Log'], 'Notes Log');
-    const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array' });
+    const out = XLSX.write(newWb, { bookType: 'xlsx', type: 'array', compression: true });
     const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     await fetch(`https://www.googleapis.com/upload/drive/v3/files/${sheetId}?uploadType=media`, {
       method: 'PATCH', headers: { Authorization: `Bearer ${gdriveToken}`, 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }, body: blob
@@ -4211,8 +4637,8 @@ function confirmMarkLost() {
     p.lostReason = reason;
     p.lostDate = todayStr();
     saveTracker();
-    if (p.clientId) {
-      ensureToken().then(() => moveClientFolderOnLost(p)).catch(() => {
+    if (p.clientId && !p.linkedClient) {   // v2.9: a linked card never moves the client's own folder
+      ensureToken().then(() => queueClientRecords(() => moveClientFolderOnLost(p))).catch(() => {
         showToast('\u26A0\uFE0F Could not move folder to Lost \u2014 mark it again to retry');
       });
     }
@@ -4247,9 +4673,10 @@ function promoteToClient(id) {
       );
       return;
     }
-    window.location.href = `${PROSPECT_FORM_URL}/?client=${encodeURIComponent(p.clientId)}&name=${encodeURIComponent(p.company)}`;
+    leaveTo(`${PROSPECT_FORM_URL}/?client=${encodeURIComponent(p.clientId)}&name=${encodeURIComponent(p.company)}`);
     return;
   }
+  if (isClientCard(p)) { openLinkModal(id); return; }   // v2.9
   const params = new URLSearchParams({
     promote: '1',
     company: p.company || '',
@@ -4431,7 +4858,7 @@ function renderStageStrip(counts) {
   const block = document.getElementById('stageBlock');
   if (block) block.style.display = viewMode === 'pipeline' ? '' : 'none';
   if (viewMode !== 'pipeline') { strip.innerHTML = ''; return; }
-  const stages = PIPELINE_STATUSES;
+  const stages = OPEN_STAGES;
   strip.innerHTML = `<button class="filter-pill${!stageFilter.size ? ' active' : ''}" onclick="setStageFilter('ALL')">All</button>` + stages.map(s =>
     `<button class="filter-pill${stageFilter.has(s) ? ' active' : ''}" onclick="setStageFilter('${s}')">${s} (${counts[s]||0})</button>`
   ).join('');
@@ -4634,6 +5061,8 @@ function cardHtml(p) {
     ? `Not contacted yet${ageDays === null ? '' : ageDays === 0 ? ' \u2014 added today' : ` \u2014 added ${ageDays} day${ageDays !== 1 ? 's' : ''} ago`}`
     : p.nextFollowUp
     ? (bucket === 'overdue' ? `Overdue by ${daysBetween(p.nextFollowUp, todayStr())} day${daysBetween(p.nextFollowUp, todayStr())!==1?'s':''}` : bucket === 'today' ? 'Due today' : 'Due ' + fmtDate(p.nextFollowUp))
+    : isClientCard(p)
+    ? (lastTouch(p) ? `Last contact ${fmtDate(lastTouch(p))}` : 'No contact logged yet')
     : (p.createdDate ? `No follow-up set \u2014 added ${daysBetween(p.createdDate, todayStr())} day${daysBetween(p.createdDate, todayStr())!==1?'s':''} ago` : 'No follow-up set');
   const activityHtml = (p.activity || []).map((a, i) => ({ a, i })).reverse().map(({ a, i }) => `
     <div class="activity-entry${a.email ? ' has-email' : ''}"${a.email ? ` onclick="viewSentEmail('${p.id}',${i})"` : ''}>
@@ -4668,6 +5097,7 @@ function cardHtml(p) {
     </div>
     <div class="p-detail${openCards.has(p.id) ? ' open' : ''}" id="detail-${p.id}">
       ${expiredHtml}
+      ${clientActionsHtml(p)}
       <div class="plan-row"><button class="plan-btn ${planned ? 'on' : ''}" onclick="togglePlan('${p.id}')">${planned ? '&#10003; In today\'s plan \u2014 tap to remove' : '+ Add to today\'s plan'}</button></div>
       ${secOpen(p, 1, 'Business &amp; site contact', '')}
       <div class="p-field-row">
@@ -4870,8 +5300,8 @@ function cardHtml(p) {
         ${logTile(p, 'visit', 'quickLogVisit', '\uD83E\uDD1D', 'F2F visit')}
         ${p.status === 'New Lead' ? `<button class="qa-btn" onclick="addToPipeline(['${p.id}'])">\u2192 Add to Pipeline</button>` : ''}
         ${p.status === 'Targeted' && !wasContacted(p) ? `<button class="qa-btn" onclick="backToCold('${p.id}')">\u2190 Back to Cold</button>` : ''}
-        <button class="qa-btn${p.clientId ? ' done' : ''}" onclick="generateQuote('${p.id}')">${p.clientId ? '\u2192 Open quote builder' : '\u2192 Generate quote'}</button>
-        <button class="qa-btn" onclick="promoteToClient('${p.id}')">Complete client details</button>
+        ${isClientCard(p) ? '' : `<button class="qa-btn${p.clientId ? ' done' : ''}" onclick="generateQuote('${p.id}')">${p.clientId ? '\u2192 Open quote builder' : '\u2192 Generate quote'}</button>
+        <button class="qa-btn" onclick="promoteToClient('${p.id}')">Complete client details</button>`}
         <button class="qa-btn lost" onclick="openLostModal('${p.id}')">Mark lost</button>
       </div>
       <div class="activity-log">${activityHtml}</div>
@@ -4880,7 +5310,6 @@ function cardHtml(p) {
         <button class="btn btn-ghost" onclick="addNote('${p.id}', this.previousElementSibling)">Add</button>
       </div>
       ${p.lostReason ? `<div class="lost-reason-tag">Lost — ${escapeHtml(p.lostReason)}</div>` : ''}
-      ${p.status === 'Won' && p.clientId ? `<div style="font-size:11px;color:#4ADE80;margin-top:8px;">Won \u2014 client details are now kept in the Prospect/Client form. Edits here no longer update Client Records.</div>` : ''}
       </div></div>
       <div class="remove-row">${canMarkExistingClient(p) ? `<button class="remove-link" style="color:#64d2ff;margin-right:14px;" onclick="markExistingClient('${p.id}')">Already a BioBlue client</button>` : ''}${!isAdmin() ? '' : p.clientId
         ? `<span class="remove-blocked">Can't be removed \u2014 it has a Client ID (${escapeHtml(p.clientId)}) and history. Mark it Lost instead.</span>`
@@ -4981,6 +5410,7 @@ function markExistingClient(id) {
 function undoExistingClient(p, prevStatus, prevStage) {
   if (!p || p.status !== EXISTING_CLIENT) return;
   p.status = prevStatus;
+  p.movedAt = Date.now();
   if (prevStage) p.stageDate = prevStage; else delete p.stageDate;
   delete p.existingClientDate;
   p.activity.push({ date: todayStr(), type: 'note', text: `Existing client mark undone by ${currentBDM}` });
@@ -5300,7 +5730,8 @@ function render() {
     return true;
   };
   const visible = prospects.filter(passes);
-  const activeBase = visible.filter(p => PIPELINE_STATUSES.includes(p.status));
+  const activeBase = visible.filter(p => OPEN_STAGES.includes(p.status));
+  const clients = visible.filter(isClientCard).sort((a, b) => (a.company || '').trim().localeCompare((b.company || '').trim()));
   // v2.7: Stalled / No next step chips (counts follow the other filters)
   const stalledN = activeBase.filter(stallInfo).length, noNextN = activeBase.filter(noNextStep).length;
   if ((healthFilter === 'stalled' && !stalledN) || (healthFilter === 'nonext' && !noNextN)) healthFilter = null;
@@ -5341,18 +5772,21 @@ function render() {
   const todayAll = forCounts.filter(p => isPlannedToday(p));
   document.getElementById('todayTabInfo').textContent = todayAll.length ? `${todayAll.length} planned` : 'none planned';
   // Business-type chips count the leads in the current view (other filters applied, type filter not).
-  const viewPool = forCounts.filter(p => viewMode === 'cold' ? p.status === 'New Lead' : viewMode === 'today' ? isPlannedToday(p) : PIPELINE_STATUSES.includes(p.status));
+  const viewPool = forCounts.filter(p => viewMode === 'cold' ? p.status === 'New Lead' : viewMode === 'today' ? isPlannedToday(p) : viewMode === 'clients' ? isClientCard(p) : OPEN_STAGES.includes(p.status));
   renderTypeChips(viewPool);
   document.getElementById('sortRow').style.display = viewMode === 'cold' && !(nearMode && myPos) ? '' : 'none';
   const pipeCount = forCounts.filter(p => PIPELINE_STATUSES.includes(p.status) && p.status !== 'Won').length;
   const oldest = coldAll.reduce((m, p) => p.createdDate ? Math.max(m, daysBetween(p.createdDate, todayStr())) : m, 0);
   document.getElementById('pipelineTabInfo').textContent = `${pipeCount} in motion`;
-  document.getElementById('coldTabInfo').textContent = coldAll.length ? `${coldAll.length} · oldest ${oldest} day${oldest !== 1 ? 's' : ''}` : 'none';
+  const clientCount = forCounts.filter(isClientCard).length;
+  document.getElementById('clientsTabInfo').textContent = clientCount ? `${clientCount} won` : trackerFileId && !clientsLoaded ? '\u2026' : 'none yet';
+  document.getElementById('coldTabInfo').textContent = coldAll.length ? `${coldAll.length} · ${oldest} d` : 'none';
 
   // With a stage selected, sort every bucket newest-added-first instead of
   // by follow-up urgency — you're already looking at one stage, so "what's
   // most recent" matters more than "what's most overdue" within it. With
   // no stage selected, keep the original urgency-first behaviour.
+  const clientDue = p => ['overdue', 'today'].includes(bucketFor(p));
   const byFollowUpAsc = (a,b) => a.nextFollowUp.localeCompare(b.nextFollowUp);
   const byCreatedOldest = (a,b) => (a.createdDate||'').localeCompare(b.createdDate||'');
   const byCreatedNewest = (a,b) => (b.createdDate||'').localeCompare(a.createdDate||'');
@@ -5379,7 +5813,7 @@ function render() {
            shown.map(cardHtml).join('');
   };
 
-  renderActiveFilters(viewMode === 'cold' ? cold.length : viewMode === 'today' ? todayList.length : active.length);
+  renderActiveFilters(viewMode === 'cold' ? cold.length : viewMode === 'today' ? todayList.length : viewMode === 'clients' ? clients.length : active.length);
 
   const dash = document.getElementById('dashboard');
   nearDist = new Map();
@@ -5392,12 +5826,12 @@ function render() {
   }
   let nearHtml = null;
   if (nearMode && myPos) {
-    const pool = viewMode === 'cold' ? cold : viewMode === 'today' ? todayList : active;
+    const pool = viewMode === 'cold' ? cold : viewMode === 'today' ? todayList : viewMode === 'clients' ? clients : active;
     const placed = pool.filter(hasCoords);
     placed.forEach(p => nearDist.set(p.id, distanceKm(myPos.lat, myPos.lng, p.lat, p.lng)));
     const near = placed.filter(p => nearDist.get(p.id) <= nearRadiusKm).sort((a, b) => nearDist.get(a.id) - nearDist.get(b.id));
     const unplaced = pool.length - placed.length;
-    const label = `Near ${myPos.label ? escapeHtml(myPos.label) : 'you'} \u2014 ${viewMode === 'cold' ? 'Cold' : viewMode === 'today' ? "Today's plan" : 'Pipeline'}, ${nearRadiusKm === Infinity ? 'any distance' : 'within ' + nearRadiusKm + ' km'}`;
+    const label = `Near ${myPos.label ? escapeHtml(myPos.label) : 'you'} \u2014 ${viewMode === 'cold' ? 'Cold' : viewMode === 'today' ? "Today's plan" : viewMode === 'clients' ? 'Clients' : 'Pipeline'}, ${nearRadiusKm === Infinity ? 'any distance' : 'within ' + nearRadiusKm + ' km'}`;
     nearHtml = (near.length ? section(label, 'near', near) : `<div class="section-label near">${label} <span class="section-count">0</span></div><div class="empty-note">Nothing in range \u2014 try a wider distance or the other tab.</div>`) +
       (unplaced ? `<div class="empty-note">${unplaced} lead${unplaced !== 1 ? 's' : ''} in this view can't be placed \u2014 add a street address or suburb.</div>` : '');
   }
@@ -5413,6 +5847,8 @@ function render() {
     ? (todayList.length ? routeCardHtml(todayList) : '') + section(`Today's plan \u2014 ${escapeHtml(currentBDM)}`, 'today', todayList)
     : viewMode === 'cold'
     ? (cold.length ? `<div class="sel-row"><button class="link-btn" onclick="toggleColdSelect()">${coldSelect ? 'Cancel select' : 'Select several \u2192 Pipeline'}</button></div>` : '') + section(pqOnly ? `Previously quoted \u2014 not yet followed up, ${COLD_SORT_LABELS[coldSort]}` : `Cold \u2014 not yet contacted, ${COLD_SORT_LABELS[coldSort]}`,'cold',cold)
+    : viewMode === 'clients'
+    ? section('Follow-up due', 'overdue', clients.filter(clientDue).sort(byFollowUpAsc)) + section('Clients', 'upcoming', clients.filter(p => !clientDue(p)))
     : stalledSorted ? section('Stalled \u2014 longest since last touch first', 'overdue', stalledSorted)
     : noNextSorted ? section('No next step \u2014 longest in stage first', 'nodate', noNextSorted)
     : section('Overdue','overdue',overdue) + section('Due today','today',today) +
@@ -5424,6 +5860,8 @@ function render() {
         ? "Nothing planned for today \u2014 swipe a card right, or open it and tap Add to today's plan."
         : viewMode === 'cold'
         ? 'No cold leads \u2014 tap + to add one, or Research an area.'
+        : viewMode === 'clients'
+        ? (clientsLoaded ? 'No clients yet \u2014 a card moves here when you mark it Won.' : 'Loading clients\u2026')
         : 'Nothing in the pipeline yet \u2014 log a call, email or visit on a Cold lead, or tap Add to Pipeline, to move it here.');
   const cardsShown = cardBudget === Infinity ? cardsTotal : pageLimit - Math.max(0, cardBudget);
   const moreHtml = cardsShown < cardsTotal
