@@ -856,7 +856,7 @@ const SETTINGS_FILE_NAME = 'BB_Prospect_Tracker_Settings.json';
 const PROSPECT_FORM_URL  = 'https://michaelhodnett2022-coder.github.io/bioblue-prospect';
 const QUOTE_BUILDER_URL  = 'https://michaelhodnett2022-coder.github.io/bioblue-quote';
 const PROSPECTS_FOLDER   = 'Prospects';
-const CLIENTS_FOLDER     = 'Clients';
+const CLIENTS_FOLDER     = 'Clients Waiting to Onboard';   // v2.11: was 'Clients'. Same name in the Prospect form and Hub
 const LOST_FOLDER        = 'Lost';
 const CLIENT_RECORDS_NAME= 'BioBlue_Client_Records.xlsx';
 
@@ -4449,14 +4449,14 @@ async function finishWon(p) {
   _folderMoves.add(p.id);
   p.folderMove = 'pending';
   saveTracker(); render();
-  showToast('Moving folder to Clients…');
+  showToast(`Moving folder to ${CLIENTS_FOLDER}…`);
   let ok = false;
   try {
     await ensureToken();
     await queueClientRecords(() => moveClientFolderOnWon(p));
     delete p.folderMove;
     ok = true;
-    showToast('✅ Moved to Clients folder');
+    showToast(`✅ Moved to ${CLIENTS_FOLDER}`);
   } catch (e) {
     p.folderMove = 'failed';
     showToast('⚠️ Folder not moved — ' + e.message + '. Tap Retry on the card.');
@@ -4545,8 +4545,8 @@ function clientActionsHtml(p) {
   if (!isClientCard(p)) return '';
   const warn = !p.clientId
     ? `<div class="client-warn">Not linked to a client record yet.<div class="qe-btns"><button class="qa-btn" onclick="openLinkModal('${p.id}')">Link to client record</button></div></div>`
-    : _folderMoves.has(p.id) ? '<div class="client-warn">Moving the Drive folder to Clients…</div>'
-    : p.folderMove ? `<div class="client-warn">The Drive folder hasn't been moved to Clients yet.<div class="qe-btns"><button class="qa-btn" onclick="retryFolderMove('${p.id}')">Retry</button></div></div>`
+    : _folderMoves.has(p.id) ? `<div class="client-warn">Moving the Drive folder to ${CLIENTS_FOLDER}…</div>`
+    : p.folderMove ? `<div class="client-warn">The Drive folder hasn't been moved to ${CLIENTS_FOLDER} yet.<div class="qe-btns"><button class="qa-btn" onclick="retryFolderMove('${p.id}')">Retry</button></div></div>`
     : '';
   const step1 = formDue(p) && !_folderMoves.has(p.id)
     ? `<div class="quote-expired">Step 1: client form not completed.<div class="qe-btns"><button class="qa-btn" onclick="promoteToClient('${p.id}')">Complete client form</button></div></div>`
